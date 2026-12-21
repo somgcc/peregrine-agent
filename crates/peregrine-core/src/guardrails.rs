@@ -67,6 +67,13 @@ pub enum GuardrailAction<'a> {
 pub struct Guardrails {
     pub budgets: Budgets,
     pub interactive: bool,
+    /// Tool names whose calls always need human approval (`Verdict::Ask`).
+    /// Empty by default: no behavior change unless a frontend opts in
+    /// (the web console defaults to bash/write/edit). `Ask` only ever
+    /// tightens `Allow`; budgets and loop detection still `Deny` first
+    /// by lattice composition, and an approved ask can never override
+    /// a deny.
+    pub ask_tools: Vec<String>,
     turns_used: usize,
     tool_calls_used: usize,
     /// Recent tool calls (name, args) for loop detection, newest last.
@@ -83,6 +90,7 @@ impl Guardrails {
         Self {
             budgets,
             interactive,
+            ask_tools: Vec::new(),
             turns_used: 0,
             tool_calls_used: 0,
             recent_calls: VecDeque::new(),
@@ -114,7 +122,12 @@ impl Guardrails {
                 if detect_loop(&self.recent_calls, name, args) {
                     verdict = verdict.compose(Verdict::Deny);
                 }
-                if verdict == Verdict::Allow {
+                if self.ask_tools.iter().any(|t| t == name) {
+                    verdict = verdict.compose(Verdict::Ask);
+                }
+                // Count Allow AND Ask against the budget: an approved ask
+                // executes, so exempting it would bypass the budget.
+                if verdict != Verdict::Deny {
                     self.tool_calls_used += 1;
                     self.recent_calls.push_back((name.to_string(), args.clone()));
                     while self.recent_calls.len() > LOOP_WINDOW {
@@ -262,6 +275,42 @@ mod tests {
         );
         assert_eq!(
             g.evaluate(GuardrailAction::TurnStart { turn: 3 }),
+            Verdict::Deny
+        );
+    }
+
+    #[test]
+    fn ask_tools_ask_but_deny_still_wins() {
+        let mut g = Guardrails::new(Budgets::default(), true);
+        g.ask_tools = vec!["bash".to_string()];
+        let args = json!({"command": "ls"});
+        assert_eq!(
+            g.evaluate(GuardrailAction::ToolCall {
+                name: "bash",
+                args: &args
+            }),
+            Verdict::Ask
+        );
+        assert_eq!(
+            g.evaluate(GuardrailAction::ToolCall {
+                name: "read",
+                args: &args
+            }),
+            Verdict::Allow
+        );
+        // Third identical bash call completes a loop: Deny beats Ask.
+        assert_eq!(
+            g.evaluate(GuardrailAction::ToolCall {
+                name: "bash",
+                args: &args
+            }),
+            Verdict::Ask
+        );
+        assert_eq!(
+            g.evaluate(GuardrailAction::ToolCall {
+                name: "bash",
+                args: &args
+            }),
             Verdict::Deny
         );
     }

@@ -17,7 +17,9 @@ path = "../../examples/custom_tool.rs"
 [dependencies]
 peregrine-core.workspace = true
 peregrine-llm.workspace = true
+peregrine-sandbox.workspace = true
 peregrine-tools.workspace = true
+peregrine-web.workspace = true
 tokio.workspace = true
 futures.workspace = true
 serde.workspace = true

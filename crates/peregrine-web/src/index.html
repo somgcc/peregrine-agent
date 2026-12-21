@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>游隼 Peregrine 控制台</title>
+<style nonce="__NONCE__">
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --border: #2a3342;
+    --text: #e6edf3; --muted: #8b98a9; --accent: #58a6ff; --ok: #3fb950;
+    --err: #f85149; --warn: #d29922; --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 16px;
+           background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  header .logo { font-weight: 700; font-size: 16px; }
+  .badge { font: 12px var(--mono); color: var(--muted); border: 1px solid var(--border);
+           border-radius: 999px; padding: 2px 10px; background: var(--panel2); }
+  .badge b { color: var(--text); font-weight: 600; }
+  #running-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  #running-dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  #usage { margin-left: auto; font: 12px var(--mono); color: var(--muted); }
+  main { flex: 1; display: flex; min-height: 0; }
+  #sidebar { width: 264px; border-right: 1px solid var(--border); background: var(--panel);
+             display: flex; flex-direction: column; min-height: 0; }
+  #sidebar h2 { font-size: 12px; color: var(--muted); margin: 12px 14px 6px; letter-spacing: .1em; }
+  #new-session { margin: 0 14px 10px; }
+  #sessions { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
+  .session { padding: 8px 10px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; }
+  .session:hover { background: var(--panel2); }
+  .session.current { background: var(--panel2); border-color: var(--border); }
+  .session .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; }
+  .session .meta { font: 11px var(--mono); color: var(--muted); margin-top: 2px; }
+  .session .live { color: var(--ok); }
+  #content { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #timeline { flex: 1; overflow-y: auto; padding: 18px 22px; }
+  #timeline .empty { color: var(--muted); text-align: center; margin-top: 18vh; }
+  .turn-sep { color: var(--muted); font: 11px var(--mono); margin: 18px 0 8px;
+              border-top: 1px dashed var(--border); padding-top: 8px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+          padding: 10px 14px; margin: 8px 0; max-width: 920px; }
+  .card.user { border-left: 3px solid var(--accent); }
+  .card.assistant { border-left: 3px solid var(--ok); }
+  .card.tool { border-left: 3px solid var(--warn); font-family: var(--mono); font-size: 12.5px; }
+  .card.tool.error { border-left-color: var(--err); }
+  .card .who { font-size: 11px; color: var(--muted); letter-spacing: .08em; margin-bottom: 4px;
+               display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .card .body { white-space: pre-wrap; word-break: break-word; }
+  .card pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word;
+              background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+  .sandbox-badge { color: var(--warn); border: 1px solid var(--warn); border-radius: 999px;
+                   padding: 0 7px; font-size: 11px; }
+  .status-ok { color: var(--ok); } .status-err { color: var(--err); }
+  .expand { color: var(--accent); cursor: pointer; font-size: 12px; margin-top: 4px; display: inline-block; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+           border-radius: 8px; padding: 7px 16px; cursor: pointer; font-size: 13px; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1f4d8f; border-color: var(--accent); }
+  button.danger { border-color: var(--err); color: var(--err); }
+  button:disabled { opacity: .45; cursor: default; }
+  #composer { border-top: 1px solid var(--border); background: var(--panel); padding: 12px 22px; }
+  #composer .row { display: flex; gap: 10px; max-width: 920px; }
+  #prompt { flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+            border-radius: 8px; padding: 9px 12px; font: inherit; resize: vertical; min-height: 42px; }
+  #steer-row { display: none; margin-top: 8px; }
+  #steer { flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--warn);
+           border-radius: 8px; padding: 8px 12px; font: inherit; }
+  #notice { color: var(--muted); font-size: 12px; margin-top: 6px; min-height: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">游隼 Peregrine</span>
+  <span id="running-dot"></span>
+  <span class="badge">provider <b id="st-provider">…</b></span>
+  <span class="badge">model <b id="st-model">…</b></span>
+  <span class="badge">sandbox <b id="st-sandbox">…</b></span>
+  <span class="badge">ask 策略 <b id="st-ask">…</b></span>
+  <span id="usage"></span>
+</header>
+<main>
+  <aside id="sidebar">
+    <h2>会话</h2>
+    <button id="new-session">+ 新会话</button>
+    <div id="sessions"></div>
+  </aside>
+  <section id="content">
+    <div id="timeline"></div>
+    <div id="composer">
+      <div class="row">
+        <textarea id="prompt" placeholder="输入任务，Enter 发送（Shift+Enter 换行）…"></textarea>
+        <button id="send" class="primary">发送</button>
+        <button id="interrupt" class="danger" disabled>中断</button>
+      </div>
+      <div class="row" id="steer-row">
+        <input id="steer" placeholder="运行中转向：这条消息会在当前 turn 后注入…">
+        <button id="steer-send">转向发送</button>
+      </div>
+      <div id="notice"></div>
+    </div>
+  </section>
+</main>
+<script nonce="__NONCE__">
+"use strict";
+// All agent/tool/model output is untrusted: this page builds DOM only
+// via createElement + textContent only.
+const $ = (id) => document.getElementById(id);
+const state = {
+  status: null, sessions: [], currentId: null, activeSession: null,
+  running: false, toolCards: new Map(),
+  streamCard: null, usageIn: 0, usageOut: 0,
+};
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+function notice(msg) { $("notice").textContent = msg || ""; }
+async function api(path, opts) {
+  const init = opts || {};
+  init.headers = Object.assign({}, init.headers || {});
+  if ((init.method || "GET") === "POST") {
+    init.headers["x-peregrine"] = "1";
+    init.headers["content-type"] = "application/json";
+  }
+  const res = await fetch(path, init);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+function fmtTime(secs) {
+  if (!secs) return "";
+  const d = new Date(secs * 1000);
+  return d.toLocaleString("zh-CN", { hour12: false });
+}
+function scrollDown() {
+  const t = $("timeline");
+  t.scrollTop = t.scrollHeight;
+}
+function setRunning(running, activeSession) {
+  state.running = running;
+  if (activeSession !== undefined) state.activeSession = activeSession;
+  $("running-dot").className = running ? "on" : "";
+  $("interrupt").disabled = !running;
+  $("send").disabled = running;
+  $("steer-row").style.display = running ? "flex" : "none";
+}
+function renderUsage() {
+  $("usage").textContent =
+    "tokens 入 " + state.usageIn + " / 出 " + state.usageOut;
+}
+function renderStatus(st) {
+  state.status = st;
+  $("st-provider").textContent = st.provider || "?";
+  $("st-model").textContent = st.model || "?";
+  $("st-sandbox").textContent = st.sandbox || "?";
+  $("st-ask").textContent =
+    (st.ask_tools && st.ask_tools.length ? st.ask_tools.join(",") : "无") +
+    (st.ask_policy === "auto_allow_sandboxed"
+      ? " · 沙箱内自动放行"
+      : " · 无沙箱自动拒绝");
+  if (st.usage_total) {
+    state.usageIn = st.usage_total.input_tokens || 0;
+    state.usageOut = st.usage_total.output_tokens || 0;
+    renderUsage();
+  }
+  setRunning(!!st.running, st.active_session || null);
+}
+function renderSessions() {
+  const box = $("sessions");
+  box.replaceChildren();
+  for (const s of state.sessions) {
+    const div = el("div", "session" + (s.id === state.currentId ? " current" : ""));
+    div.appendChild(el("div", "title", s.title || "(无标题)"));
+    const meta = el("div", "meta");
+    meta.textContent =
+      fmtTime(s.created_at) + " · " + s.turns + " turns · " + (s.model || "");
+    if (s.active) {
+      const live = el("span", "live", " ● 运行中");
+      meta.appendChild(live);
+    }
+    div.appendChild(meta);
+    div.addEventListener("click", () => selectSession(s.id));
+    box.appendChild(div);
+  }
+}
+async function loadSessions() {
+  const data = await api("/api/sessions");
+  state.sessions = data.sessions || [];
+  renderSessions();
+}
+function card(cls, who) {
+  const c = el("div", "card " + cls);
+  const head = el("div", "who");
+  head.appendChild(el("span", null, who));
+  c.appendChild(head);
+  const body = el("div", "body");
+  c.appendChild(body);
+  $("timeline").appendChild(c);
+  return { root: c, head, body };
+}
+function truncatable(parent, text, cap) {
+  // Huge results: render capped, expand on demand (textContent only).
+  const pre = el("pre", null, text.length > cap ? text.slice(0, cap) + "\n…" : text);
+  parent.appendChild(pre);
+  if (text.length > cap) {
+    const btn = el("span", "expand", "展开全部（" + text.length + " 字符）");
+    btn.addEventListener("click", () => { pre.textContent = text; btn.remove(); });
+    parent.appendChild(btn);
+  }
+}
+function renderMessages(messages) {
+  const t = $("timeline");
+  t.replaceChildren();
+  state.toolCards.clear();
+  state.streamCard = null;
+  if (!messages.length) {
+    t.appendChild(el("div", "empty", "新会话：在下方输入任务开始。"));
+    return;
+  }
+  for (const m of messages) {
+    if (m.role === "user") {
+      const text = (m.content || []).map((c) => c.text || "").join("");
+      if (text) card("user", "你").body.textContent = text;
+    } else if (m.role === "assistant") {
+      for (const c of m.content || []) {
+        if (c.type === "text" && c.text) {
+          card("assistant", "游隼").body.textContent = c.text;
+        } else if (c.type === "tool_call") {
+          const tc = card("tool", "工具 · " + c.name);
+          tc.head.appendChild(el("span", "sandbox-badge",
+            "sandbox: " + (state.status ? state.status.sandbox : "?")));
+          truncatable(tc.body, JSON.stringify(c.args, null, 2), 2000);
+        }
+      }
+    } else if (m.role === "tool_result") {
+      const r = m.result || {};
+      const tc = card("tool" + (r.is_error ? " error" : ""),
+        "工具结果" + (r.is_error ? "（错误）" : ""));
+      truncatable(tc.body, r.content || "", 4000);
+    }
+  }
+  scrollDown();
+}
+async function selectSession(id) {
+  state.currentId = id;
+  renderSessions();
+  try {
+    const data = await api("/api/sessions/" + encodeURIComponent(id));
+    renderMessages(data.messages || []);
+    if (data.truncated) {
+      notice("会话较长：显示最近 " + (data.messages || []).length +
+             " / " + data.messages_total + " 条消息");
+    } else notice("");
+  } catch (e) { notice("加载会话失败：" + e.message); }
+}
+function newSession() {
+  state.currentId = null;
+  renderSessions();
+  renderMessages([]);
+  notice("");
+  $("prompt").focus();
+}
+// ---- live events ----
+function onAgentEvent(sessionId, ev) {
+  const viewing = sessionId === state.currentId;
+  if (ev.type === "agent_end" && ev.usage) {
+    state.usageIn += ev.usage.input_tokens || 0;
+    state.usageOut += ev.usage.output_tokens || 0;
+    renderUsage();
+  }
+  if (!viewing) return;
+  const t = $("timeline");
+  const empty = t.querySelector(".empty");
+  if (empty) empty.remove();
+  switch (ev.type) {
+    case "turn_start":
+      t.appendChild(el("div", "turn-sep", "turn " + ev.turn));
+      break;
+    case "message_start":
+      state.streamCard = card("assistant", "游隼");
+      break;
+    case "message_update":
+      if (!state.streamCard) state.streamCard = card("assistant", "游隼");
+      state.streamCard.body.textContent += ev.text_delta || "";
+      break;
+    case "message_end":
+      if (state.streamCard) {
+        if (ev.text) state.streamCard.body.textContent = ev.text;
+        if (!state.streamCard.body.textContent) state.streamCard.root.remove();
+        state.streamCard = null;
+      } else if (ev.text) {
+        card("assistant", "游隼").body.textContent = ev.text;
+      }
+      break;
+    case "tool_execution_start": {
+      const tc = card("tool", "工具 · " + ev.name);
+      tc.head.appendChild(el("span", "sandbox-badge",
+        "sandbox: " + (state.status ? state.status.sandbox : "?")));
+      const st = el("span", null, "运行中…");
+      tc.head.appendChild(st);
+      truncatable(tc.body, JSON.stringify(ev.args || {}, null, 2), 2000);
+      const out = el("pre", null, "");
+      out.style.display = "none";
+      tc.body.appendChild(out);
+      state.toolCards.set(ev.id, { root: tc.root, head: tc.head, body: tc.body, out, status: st });
+      break;
+    }
+    case "tool_execution_update": {
+      const tc = state.toolCards.get(ev.id);
+      if (tc) {
+        tc.out.style.display = "block";
+        tc.out.textContent += ev.text || "";
+      }
+      break;
+    }
+    case "tool_execution_end": {
+      const tc = state.toolCards.get(ev.id);
+      if (tc) {
+        tc.status.textContent =
+          (ev.is_error ? "错误" : "完成") + " · " + (ev.duration_ms || 0) + " ms";
+        tc.status.className = ev.is_error ? "status-err" : "status-ok";
+        if (ev.is_error) tc.root.classList.add("error");
+        if (ev.result_preview && !tc.out.textContent) {
+          tc.out.style.display = "block";
+          tc.out.textContent = ev.result_preview;
+        }
+        state.toolCards.delete(ev.id);
+      }
+      break;
+    }
+  }
+  scrollDown();
+}
+function onSse(msg) {
+  switch (msg.kind) {
+    case "snapshot":
+      renderStatus(msg.status);
+      break;
+    case "agent_event":
+      setRunning(true, msg.session_id);
+      onAgentEvent(msg.session_id, msg.event);
+      break;
+    case "run_finished": {
+      setRunning(false, null);
+      const st = msg.status;
+      notice("运行结束：" + (typeof st === "string" ? st : JSON.stringify(st)) +
+             " · " + msg.turns + " turns · " + msg.tool_calls + " 次工具调用");
+      loadSessions();
+      if (msg.session_id === state.currentId) selectSession(msg.session_id);
+      break;
+    }
+    case "lagged":
+      notice("事件流丢弃了 " + msg.dropped + " 条，正在重新同步…");
+      loadSessions();
+      if (state.currentId) selectSession(state.currentId);
+      break;
+  }
+}
+async function connectSse() {
+  // fetch-based SSE (cookie auth same-origin), auto-reconnect.
+  for (;;) {
+    try {
+      const res = await fetch("/api/events");
+      if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) >= 0) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("data: ")) {
+              try { onSse(JSON.parse(line.slice(6))); } catch (e) { /* skip */ }
+            }
+          }
+        }
+      }
+    } catch (e) { /* reconnect below */ }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+// ---- composer ----
+async function sendPrompt() {
+  const text = $("prompt").value.trim();
+  if (!text || state.running) return;
+  $("prompt").value = "";
+  const shown = card("user", "你");
+  shown.body.textContent = text;
+  const empty = $("timeline").querySelector(".empty");
+  if (empty) empty.remove();
+  scrollDown();
+  try {
+    const data = await api("/api/run", {
+      method: "POST",
+      body: JSON.stringify({ prompt: text, session_id: state.currentId }),
+    });
+    state.currentId = data.session_id;
+    setRunning(true, data.session_id);
+    notice("运行中…");
+    loadSessions();
+  } catch (e) {
+    notice("发送失败：" + e.message);
+  }
+}
+$("send").addEventListener("click", sendPrompt);
+$("prompt").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
+});
+$("interrupt").addEventListener("click", async () => {
+  try { await api("/api/interrupt", { method: "POST", body: "{}" }); }
+  catch (e) { notice("中断失败：" + e.message); }
+});
+$("steer-send").addEventListener("click", async () => {
+  const text = $("steer").value.trim();
+  if (!text) return;
+  $("steer").value = "";
+  try {
+    await api("/api/steer", { method: "POST", body: JSON.stringify({ text }) });
+    const c = card("user", "你（转向）");
+    c.body.textContent = text;
+    scrollDown();
+  } catch (e) { notice("转向失败：" + e.message); }
+});
+$("new-session").addEventListener("click", newSession);
+// ---- boot ----
+(async () => {
+  try {
+    const st = await api("/api/status");
+    renderStatus(st);
+    await loadSessions();
+    if (st.initial_session) {
+      const hit = state.sessions.find((s) => s.id === st.initial_session);
+      if (hit) selectSession(hit.id);
+    } else if (state.sessions.length) {
+      selectSession(state.sessions[0].id);
+    } else {
+      renderMessages([]);
+    }
+  } catch (e) {
+    notice("初始化失败：" + e.message);
+  }
+  connectSse();
+})();
+</script>
+</body>
+</html>

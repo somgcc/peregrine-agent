@@ -13,7 +13,7 @@ pub mod session;
 pub mod tool;
 pub mod transcript;
 
-pub use agent::{Agent, AgentControl, AgentError, AgentEvent, AgentOutcome, BeforeToolCall, Hooks, RunStatus, TurnDecision, EVENT_CHANNEL_CAPACITY};
+pub use agent::{Agent, AgentControl, AgentError, AgentEvent, AgentOutcome, ApprovalHook, BeforeToolCall, Hooks, RunStatus, TurnDecision, EVENT_CHANNEL_CAPACITY, RESULT_PREVIEW_CHARS};
 pub use guardrails::{Budgets, GuardrailAction, Guardrails, Verdict};
 pub use llm::{LlmClient, LlmEvent, LlmRequest, StopReason, Usage};
 pub use ops::{CmdChunk, Ops};

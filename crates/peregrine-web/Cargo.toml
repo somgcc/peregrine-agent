@@ -1,0 +1,18 @@
+[package]
+name = "peregrine-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Peregrine web console: local-only token-auth HTTP + SSE timeline, session replay, guardrail approvals"
+repository.workspace = true
+
+[dependencies]
+peregrine-core.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+schemars.workspace = true

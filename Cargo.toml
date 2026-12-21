@@ -3,19 +3,21 @@ members = [
     "crates/peregrine-core",
     "crates/peregrine-llm",
     "crates/peregrine-tools",
+    "crates/peregrine-sandbox",
+    "crates/peregrine-web",
     "crates/peregrine",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/somgcc/peregrine-agent"
 authors = ["Peregrine Contributors"]
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "process", "time", "sync", "io-util", "io-std", "signal"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "process", "time", "sync", "io-util", "io-std", "signal", "net"] }
 tokio-stream = "0.1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -26,7 +28,9 @@ async-stream = "0.3"
 
 peregrine-core = { path = "crates/peregrine-core" }
 peregrine-llm = { path = "crates/peregrine-llm" }
+peregrine-sandbox = { path = "crates/peregrine-sandbox" }
 peregrine-tools = { path = "crates/peregrine-tools" }
+peregrine-web = { path = "crates/peregrine-web" }
 
 [profile.release]
 lto = true

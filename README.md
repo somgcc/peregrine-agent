@@ -45,6 +45,9 @@ OPENAI_API_KEY=sk-... OPENAI_BASE_URL=https://api.openai.com/v1 \
 ANTHROPIC_API_KEY=sk-ant-... \
   ./target/release/peregrine --print --provider anthropic "review this diff"
 
+# Web console (local-only, token auth; mock demo needs no key)
+./target/release/peregrine web --provider mock
+
 # Resume a session
 ./target/release/peregrine --print --provider mock --session <id> "and now edit it"
 ```
@@ -52,7 +55,8 @@ ANTHROPIC_API_KEY=sk-ant-... \
 ## Architecture
 
 ```
-peregrine (CLI: interactive / --print / --json)
+peregrine (CLI: interactive / --print / --json / web)
+  └─ peregrine-web    (local web console: token auth, SSE, approvals)
   └─ peregrine-tools  (built-in tools, definition-first, Ops trait)
   └─ peregrine-llm    (provider abstraction: OpenAI-compatible, Anthropic, mock)
   └─ peregrine-core   (loop, transcript, tools trait, guardrails, sessions)
@@ -125,6 +129,24 @@ All paths resolve under the working directory (symlink-aware via
 canonicalization). See [`examples/custom_tool.rs`](examples/custom_tool.rs)
 for a from-scratch custom tool (`word_count`).
 
+### Sandbox
+
+```sh
+peregrine --sandbox kiri-style --print --provider mock "list the files"
+```
+
+`--sandbox` selects how tools execute: `local` (default — v0.1 host
+behavior), `kiri-style` (a direct-`clone3` supervisor: each tool call in its
+own mount+pid+net+ipc namespace, overlayfs over a minimal rootfs, network
+off, seccomp + capability drop), `bwrap`, or `docker` (`docker run --rm`,
+fails closed when docker is absent). Under a sandbox, `bash` is confined to
+the working directory — the v0.1 gap where `bash` ran with the user's shell
+privileges is closed. Sandbox failures fail closed (error result, never a
+silent host run). Shared kernel: this is namespace confinement, not a
+gVisor/microVM sandbox for hostile code. Bench and demo:
+`cargo run -p peregrine-sandbox --example bench --release`,
+`cargo run -p peregrine-sandbox --example demo --release`.
+
 ### Providers
 
 One `LlmClient` trait; providers are data (base URL + auth scheme + wire
@@ -133,23 +155,54 @@ format), not code. Auth resolution: explicit override → stored credential
 `ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`). Usage comes from the provider
 response; there are no char-count token estimates.
 
+### Web console
+
+`peregrine web` serves a local workbench (dsh-web-style, kept
+extreme-minimal): session sidebar with replay, live SSE timeline
+(streaming text, tool cards with args/output/duration/sandbox badge),
+token usage, and steer/interrupt. There is no approval panel: the
+sandbox IS the authorization boundary (see below). Zero new dependencies — hand-rolled HTTP/1.1 on
+tokio, one embedded HTML file, vanilla JS, no build step, no CDN.
+
+Security: binds **127.0.0.1 only** (no option to widen); a one-time
+token printed in the startup URL is exchanged for an
+`HttpOnly; SameSite=Strict` cookie; every API/SSE route is 401
+unauthenticated; POSTs require a custom header (CSRF); strict CSP
+with a per-response nonce and `textContent`-only rendering (all
+model/tool output is untrusted). Guardrail `ask` is auto-resolved,
+never human-approved: mutating tools ask by default in web mode
+(`--ask-tools bash,write,edit`; `--ask-tools ""` disables), ask
+**auto-allows under a real sandbox backend** (web mode defaults
+`--sandbox` to kiri-style) and **auto-denies without one**
+(local/off, fail-closed); `deny` verdicts always block. `--port`,
+`--no-open` and the usual `--provider/--model/--session/--cwd/
+--sandbox` flags apply, so a web run is configured exactly like a
+CLI run.
+
 ## Extension roadmap
 
-- **Phase 2: lightweight Docker/sandbox extension for tool execution.**
-  The seam already exists and is the *only* seam: `Ops`. Tools depend on
-  `Ops`, never on the filesystem or spawning directly. `SandboxOps` will
-  implement `Ops` over Docker / `bwrap` / gVisor-style runtimes, selected by
-  config, with no core or tool changes. Credentials never enter the sandbox
-  (opaque short-lived tokens only, resolved server-side at egress).
-  Guardrails stay outside the agent.
-- v0.2: compaction with a real local tokenizer, `ratatui`/`crossterm` TUI
-  (16 ms render coalescing, line-diff output), interactive approval prompts
-  for `ask` verdicts, MCP as an extension (not core).
+- **Phase 2: sandbox — BUILT in v0.2 (`--sandbox`).** The seam already
+  exists and is the *only* seam: `Ops`. Tools depend on `Ops`, never on the
+  filesystem or spawning directly. `SandboxOps` implements `Ops` over a
+  Kiri-style `clone3` supervisor (`kiri-style`, the default sandbox),
+  `bwrap`, or `docker`, selected by config, with no core or tool changes.
+  `bash` is now confined to the working directory inside the sandbox (the
+  v0.1 gap). Credentials never enter the sandbox (opaque short-lived tokens
+  only, resolved server-side at egress). Guardrails stay outside the agent.
+  Measured on this machine (release, `echo hi`, 50 runs): cold spawn
+  3.14 ms median, warm pool 1.43 ms median, vs 0.89 ms local baseline;
+  bwrap 6.51 ms; docker absent. Shared kernel — not a gVisor/microVM
+  sandbox for hostile code. See DESIGN.md "Phase 2: sandbox extension
+  (as built)" for the full numbers and limits.
+- v0.2: sandbox (above) + web console (above; `ask` auto-resolves by
+  sandbox presence, no human approval). Still open: compaction with a real local
+  tokenizer, `ratatui`/`crossterm` TUI (16 ms render coalescing),
+  MCP as an extension (not core).
 - Later: sub-agents, plan mode, multi-agent fleet (durable mail + worktrees,
-  human-reviewed merge — no auto-merge), web dashboard.
+  human-reviewed merge — no auto-merge).
 
 Non-goals for v0.1 (deliberate): sub-agents, plan mode, MCP, fleet,
-auto-merge, web dashboard.
+auto-merge. (Web dashboard landed in v0.2 as the web console.)
 
 ## Perf targets (gated, not hoped for)
 

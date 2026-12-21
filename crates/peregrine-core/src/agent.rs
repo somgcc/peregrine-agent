@@ -73,9 +73,27 @@ pub enum AgentEvent {
     MessageStart,
     MessageUpdate { text_delta: String, thinking: bool },
     MessageEnd { text: String },
-    ToolExecutionStart { id: String, name: String },
+    ToolExecutionStart {
+        id: String,
+        name: String,
+        /// The call arguments, so a UI can render the card without
+        /// waiting for the transcript. `#[serde(default)]` keeps
+        /// pre-v0.2-web session logs replayable.
+        #[serde(default)]
+        args: serde_json::Value,
+    },
     ToolExecutionUpdate { id: String, text: String },
-    ToolExecutionEnd { id: String, name: String, is_error: bool },
+    ToolExecutionEnd {
+        id: String,
+        name: String,
+        is_error: bool,
+        #[serde(default)]
+        duration_ms: u64,
+        /// Result text, truncated (see `RESULT_PREVIEW_CHARS`); the full
+        /// result lives in the transcript's `ToolResult` message.
+        #[serde(default)]
+        result_preview: String,
+    },
 }
 
 /// What `before_tool_call` may decide. This is the ONLY permission gate.
@@ -100,6 +118,24 @@ pub type FinishTurnHook = Arc<dyn Fn() -> TurnDecision + Send + Sync>;
 pub type PrepareRequestHook = Arc<dyn Fn(&mut Vec<Message>) + Send + Sync>;
 pub type PrepareNextTurnHook = Arc<dyn Fn() -> Vec<Message> + Send + Sync>;
 pub type TransformContextHook = Arc<dyn Fn(Vec<Message>) -> Vec<Message> + Send + Sync>;
+/// Async resolution for a guardrail `Ask` verdict: given (tool name,
+/// args), resolve `true` to execute, `false` to refuse. The frontend
+/// owns the policy — Peregrine's is automatic, no human in the loop:
+/// the sandbox IS the authorization boundary, so the web console
+/// auto-allows ask when a real sandbox backend is active and installs
+/// no hook (fail-closed deny) when it is not. `Ask` is the ONLY
+/// verdict this hook can resolve — `Deny` never reaches it.
+pub type ApprovalHook = Arc<
+    dyn Fn(
+            String,
+            serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Max chars of tool result carried in `ToolExecutionEnd::result_preview`.
+pub const RESULT_PREVIEW_CHARS: usize = 2000;
 
 /// Hooks. All total: they return values, never `Result`, and must not fail
 /// the loop. All optional; `Hooks::default()` is a plain loop.
@@ -118,6 +154,9 @@ pub struct Hooks {
     pub prepare_next_turn: Option<PrepareNextTurnHook>,
     /// May prune/inject at the transcript level before a request.
     pub transform_context: Option<TransformContextHook>,
+    /// Resolves guardrail `Ask` verdicts. `None` (default) keeps the
+    /// v0.1 behavior: ask = error result, nothing executes.
+    pub approval: Option<ApprovalHook>,
 }
 
 /// Capacity of the bounded event channel.
@@ -599,38 +638,51 @@ impl Agent {
                         .guardrails
                         .evaluate(GuardrailAction::ToolCall { name, args });
                     let verdict = self.guardrails.resolve_ask(verdict);
-                    match verdict {
+                    // Deny is final. Ask goes to the approval hook if a
+                    // frontend installed one (web console); without one,
+                    // or on refusal, ask fails closed exactly as in v0.1.
+                    let cleared = match verdict {
                         Verdict::Deny => {
                             prepared.push(Prepared::Failed(ToolResult::error(format!(
                                 "denied by guardrail: tool call budget, loop detection, or turn limit (tool: {name})"
                             ))));
+                            false
                         }
                         Verdict::Ask => {
-                            prepared.push(Prepared::Failed(ToolResult::error(format!(
-                                "tool call requires approval (ask) and no approval was given (tool: {name})"
-                            ))));
-                        }
-                        Verdict::Allow => {
-                            // The permission hook is the ONLY other gate.
-                            let blocked = match &self.hooks.before_tool_call {
-                                Some(hook) => match hook(name, args) {
-                                    BeforeToolCall::Allow => None,
-                                    BeforeToolCall::Block { reason } => Some(reason),
-                                },
-                                None => None,
+                            let approved = match &self.hooks.approval {
+                                Some(hook) => hook(name.to_string(), (*args).clone()).await,
+                                None => false,
                             };
-                            match blocked {
-                                Some(reason) => {
-                                    prepared.push(Prepared::Failed(ToolResult::error(format!(
-                                        "blocked by hook: {reason}"
-                                    ))));
-                                }
-                                None => prepared.push(Prepared::Ready {
-                                    tool: tool.clone(),
-                                    name,
-                                    args,
-                                }),
+                            if !approved {
+                                prepared.push(Prepared::Failed(ToolResult::error(format!(
+                                    "tool call requires a sandbox (guardrail ask) and none is active (tool: {name})"
+                                ))));
                             }
+                            approved
+                        }
+                        Verdict::Allow => true,
+                    };
+                    if cleared {
+                        // The permission hook is the ONLY other gate; it
+                        // applies to approved asks too.
+                        let blocked = match &self.hooks.before_tool_call {
+                            Some(hook) => match hook(name, args) {
+                                BeforeToolCall::Allow => None,
+                                BeforeToolCall::Block { reason } => Some(reason),
+                            },
+                            None => None,
+                        };
+                        match blocked {
+                            Some(reason) => {
+                                prepared.push(Prepared::Failed(ToolResult::error(format!(
+                                    "blocked by hook: {reason}"
+                                ))));
+                            }
+                            None => prepared.push(Prepared::Ready {
+                                tool: tool.clone(),
+                                name,
+                                args,
+                            }),
                         }
                     }
                 }
@@ -685,9 +737,11 @@ impl Agent {
     ) -> ToolResult {
         let seq = self.tool_calls_made.fetch_add(1, Ordering::SeqCst);
         let event_id = format!("{name}:{seq}");
+        let started = std::time::Instant::now();
         self.emit(AgentEvent::ToolExecutionStart {
             id: event_id.clone(),
             name: name.to_string(),
+            args: args.clone(),
         });
         // Live output: this call's chunks go to the event channel as
         // ToolExecutionUpdate, so the UI prints them as they arrive. The
@@ -727,6 +781,12 @@ impl Agent {
             id: event_id,
             name: name.to_string(),
             is_error: result.is_error,
+            duration_ms: started.elapsed().as_millis() as u64,
+            result_preview: result
+                .content
+                .chars()
+                .take(RESULT_PREVIEW_CHARS)
+                .collect(),
         });
         result
     }
@@ -1176,6 +1236,40 @@ mod tests {
             _ => None,
         });
         assert!(result.unwrap().content.contains("no bash today"));
+    }
+
+    #[tokio::test]
+    async fn ask_verdict_goes_to_approval_hook() {
+        // Approved ask executes; refused ask fails closed. Deny never
+        // reaches the hook (covered by loop-detection test: the hook
+        // would approve, the third identical call is still denied).
+        for approve in [true, false] {
+            let mut agent = test_agent(vec![tool_call_script(), text_script("ok")]);
+            agent.guardrails.interactive = true;
+            agent.guardrails.ask_tools = vec!["bash".to_string()];
+            agent.hooks.approval = Some(Arc::new(move |_, _| {
+                Box::pin(async move { approve })
+            }));
+            let outcome = agent.prompt("ls".to_string()).await.unwrap();
+            assert_eq!(outcome.status, RunStatus::Completed);
+            assert_eq!(outcome.tool_calls, if approve { 1 } else { 0 });
+            let msgs = agent.messages();
+            let result = msgs.iter().find_map(|m| match m {
+                Message::ToolResult { result, .. } => Some(result),
+                _ => None,
+            });
+            let result = result.unwrap();
+            assert_eq!(result.is_error, !approve);
+            if !approve {
+                assert!(result.content.contains("requires a sandbox"));
+            }
+        }
+        // No hook installed: ask fails closed (v0.1 behavior).
+        let mut agent = test_agent(vec![tool_call_script(), text_script("ok")]);
+        agent.guardrails.interactive = true;
+        agent.guardrails.ask_tools = vec!["bash".to_string()];
+        let outcome = agent.prompt("ls".to_string()).await.unwrap();
+        assert_eq!(outcome.tool_calls, 0);
     }
 
     #[tokio::test]

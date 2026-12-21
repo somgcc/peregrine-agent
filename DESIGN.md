@@ -22,7 +22,8 @@ Study notes: Pi <https://github.com/earendil-works/pi>, Orca
 ## Non-goals (v0.1)
 
 Sub-agents, plan mode, MCP, multi-agent fleet, auto-merge, web dashboard.
-Phase 2 (planned): lightweight Docker/sandbox extension for tool execution.
+Phase 2 (built in v0.2): Kiri-style fast sandbox for tool execution — see
+"Phase 2: sandbox extension (as built)" below.
 
 ## Layering (borrowed from Pi)
 
@@ -69,7 +70,8 @@ trait Tool: Send + Sync {
 struct ToolResult { content: String, is_error: bool }
 
 // Ops: the sandbox seam. Tools depend on Ops, never on fs/spawn directly.
-// LocalOps runs on the host (v0.1 default). SandboxOps (Docker/bwrap) plugs in here in phase 2.
+// LocalOps runs on the host (v0.1 default). SandboxOps implements Ops over a
+// Kiri-style clone3 supervisor, bwrap, or Docker (v0.2, --sandbox).
 trait Ops: Send + Sync {
     async fn read_file(&self, path: &Path, offset: Option<usize>, limit: Option<usize>) -> io::Result<String>;
     async fn write_file(&self, path: &Path, content: &str) -> io::Result<()>;
@@ -143,9 +145,11 @@ Tools are definition-first: the registry holds definitions (schema + prompt
 snippet + renderers); the core adapts them.
 Path confinement: `read`, `write`, and `edit` resolve all paths under the
 working directory (symlink-aware via canonicalization). `bash` is not
-path-confined in v0.1 — it runs with the user's shell privileges and is gated
-behind the approval hook; true confinement comes with the Phase 2 sandbox
-(`SandboxOps`).
+path-confined under the default (`--sandbox local`) — it runs with the
+user's shell privileges and is gated behind the approval hook. Under
+`--sandbox kiri-style` (or `bwrap`/`docker`), `bash` is confined to the
+working directory too: it runs in its own mount+pid+net+ipc namespace with
+the cwd bind-mounted at `/work` (see "Phase 2: sandbox extension" below).
 
 ## Guardrails (borrowed from Orca engine, enforced outside the agent)
 
@@ -177,13 +181,130 @@ the future server mode.
 - `--json`: NDJSON events on stdout (machine-readable, RPC-friendly).
 - `--provider`, `--model`, `--session` (resume), `--cwd`.
 
-## Phase 2: sandbox extension
+## Phase 2: sandbox extension (as built, v0.2)
 
-Lightweight Docker/sandbox extension for tool execution. Design constraint on
-v0.1: `Ops` is the only seam — `SandboxOps` implements `Ops` over
-Docker / `bwrap` / gVisor-style runtimes, selected by config, no core changes.
-Credentials never enter the sandbox (opaque short-lived tokens only, resolved
-server-side at egress). Guardrails stay outside the agent.
+`SandboxOps` (`crates/peregrine-sandbox`) implements `Ops` over a sandbox
+backend, selected by `--sandbox <local|kiri-style|bwrap|docker|off>`
+(default `local` = v0.1 host behavior, unchanged). No core or tool changes;
+credentials never enter the sandbox (opaque short-lived tokens only, resolved
+server-side at egress). Guardrails stay outside the agent. Sandbox failures
+fail CLOSED (error result, never silent host execution) unless the user
+explicitly selected `local`.
+
+### Backend chosen: kiri-style (direct `clone3` supervisor)
+
+Borrowed from Kiri's design (not its code): a single long-lived supervisor —
+the peregrine process itself — spawns each tool call directly with `clone3`
+(`CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS`,
+plus `CLONE_NEWUSER` when unprivileged), one call per set of fresh namespaces.
+No dockerd, containerd, shim, or runc in the path, and no per-call CLI spawn.
+`bwrap` is the fallback backend; `docker run --rm` is the escape hatch for
+hosts that already run Docker (it fails closed when docker is absent, and
+was not verified live here — docker is absent on this machine).
+
+Per tool call, the child gets: overlayfs over a pre-unpacked minimal rootfs
+(static tree + `/etc/passwd`, `group`, `hosts`, `resolv.conf` — root only,
+no nameservers); host `/usr` bind-mounted read-only; the working directory
+bind-mounted read-write at `/work`; tmpfs `/tmp` (64 MiB); host `/sys`
+bind-mounted read-only; `/dev` as a tmpfs with the standard nodes
+bind-mounted; hostname `peregrine`; then `pivot_root` into the overlay.
+Limits: cgroup v2 where the controllers exist, else `RLIMIT_AS` 512 MiB,
+`RLIMIT_NPROC` 256, `RLIMIT_CPU` = the call timeout. Seccomp deny-list
+(mount, module loading, ptrace, keyrings, io_uring, BPF, …) plus a
+Docker-default capability drop and `no_new_privs`. Network is OFF by
+default: a fresh, empty network namespace with loopback down and no veth
+pair — veth create+delete is the dominant cost in Kiri's own primitive
+table, so it is never paid for a short tool call. File operations go through
+the sandbox too (`head -c` for read, `mkdir -p` + `cat` on stdin for write).
+A warm pool (default 2) parks pre-built sandboxes; a checkout sends the
+command on a control pipe and execs. A reused sandbox is reset with a fresh
+overlay upper layer and fresh namespaces — never reused dirty.
+
+### Measured (release, this machine, `echo hi`, 50 iterations)
+
+| backend | first-chunk median | first-chunk p95 | total median | total p95 |
+|---|---|---|---|---|
+| local (baseline) | 0.89 ms | 1.30 ms | 1.03 ms | 1.64 ms |
+| kiri-style cold | 3.14 ms | 3.78 ms | 3.41 ms | 4.14 ms |
+| kiri-style warm (pool 4) | 1.43 ms | 3.03 ms | 1.82 ms | 5.52 ms |
+| bwrap | 6.51 ms | 8.57 ms | 6.90 ms | 8.97 ms |
+| docker | absent | — | — | — |
+
+Targets met: cold ≤ 50 ms median, warm ≤ 10 ms median. (Kiri's "22 ms" is
+a Mac CLI number, mostly CLI startup; it is not a target here.) Bench:
+`cargo run -p peregrine-sandbox --example bench --release`. Demo:
+`cargo run -p peregrine-sandbox --example demo --release`.
+
+### Confinement, verified (15 integration tests, `cargo test -p peregrine-sandbox`)
+
+`/etc/passwd` shows only the static root entry (host users do not leak);
+host root is not visible (`ls /` has no `home`); `/usr` and `/sys` are
+read-only; `mount` is denied by seccomp (EPERM); no routes and no `eth0`
+in the sandbox; hostname is `peregrine`; `RLIMIT_AS` 512 MiB and
+`RLIMIT_NPROC` 256 are in force; a 1 s timeout kills a `sleep 30` promptly;
+file read/write/edit round-trip through the sandbox and land on the host;
+paths outside the cwd are refused.
+
+### Honest limits
+
+This is a **shared-kernel namespace sandbox, NOT a gVisor-style user-space
+kernel or a microVM**. It confines a tool call to its working directory and
+denies host access; it is not a sandbox for untrusted or hostile code — an
+escape lands on the host kernel. On this machine cgroup v2 is mounted but
+exposes no controllers, so limits fall back to rlimits (reported by
+`SandboxOps::info`, never silently degraded). `/proc` mounts fail with
+EPERM inside a user namespace on this VM's kernel, so `/proc` is an empty
+directory there (as root it mounts fine). The unprivileged (non-root) path
+is implemented but was NOT verified live here (the VM would not let an
+unprivileged user write its own uid_map). bwrap on this VM needs
+`--unshare-user` even as root (the kernel denies loopback `RTM_NEWADDR` in
+a net namespace owned by the initial user namespace, EPERM — which bwrap
+misreports as ECHILD) and the usrmerge symlinks (its new root is an empty
+tmpfs, so `/lib64/ld-linux` and `/bin/sh` do not resolve without them).
+
+## Web console (as built, v0.2)
+
+`peregrine web` (`crates/peregrine-web`) is the dsh-web-style local
+workbench: session sidebar + replay, live SSE timeline (streaming text,
+tool cards with args/output/duration/sandbox badge), token usage,
+steer/interrupt. Design philosophy is the
+project's: fast, simple, extreme-minimal.
+
+- **Zero new dependencies.** Hand-rolled HTTP/1.1 on tokio (already the
+  workspace runtime); one embedded HTML file (`include_str!`), vanilla
+  JS, no build step, no CDN, works offline. SSE push, never polling.
+  This lightness vs a plugin tree is deliberate.
+- **Loopback only, by construction** — binds 127.0.0.1, no option to
+  widen. One-time token from `/dev/urandom`, printed once in the URL,
+  exchanged for an `HttpOnly; SameSite=Strict` cookie; constant-time
+  comparison; every route 401 unauthenticated. POSTs also require a
+  custom header (CSRF: cross-origin pages cannot set it without a
+  preflight that is never answered).
+- **XSS**: all agent/tool/model output is untrusted. The page builds
+  DOM only via `createElement`/`textContent` (no `innerHTML`, no
+  inline handlers) under a strict CSP with a per-response nonce.
+- **Ask policy — no human approval, ever.** The sandbox IS the
+  authorization boundary; asking a human to approve tool calls is
+  redundant friction. Core gained the minimum to make `ask` real:
+  `Guardrails.ask_tools` (tool names that always ask; default empty,
+  web defaults to bash/write/edit) and an async `Hooks.approval`
+  policy callback. Web mode auto-resolves: **allow** when a real
+  sandbox backend is active (kiri-style/bwrap/docker — web mode
+  therefore defaults `--sandbox` to kiri-style), **deny** when
+  sandbox is local/off (no hook installed, core fails closed).
+  `Deny` verdicts always block and never reach the policy hook;
+  `before_tool_call` still applies after an auto-allow.
+- **Events**: `ToolExecutionStart` now carries `args`,
+  `ToolExecutionEnd` carries `duration_ms` + truncated
+  `result_preview` (`#[serde(default)]`, old session logs replay).
+  Replay payloads are capped (newest 500 messages/events + totals).
+- One active run at a time: a second `POST /api/run` is 409, never
+  silently queued (steer or interrupt the active run instead).
+  Session ids are charset-validated + canonicalize/prefix-checked.
+  Header/body caps (64 KiB / 1 MiB); malformed input is 400/413,
+  never a panic. The token is never written to session logs.
+- Mock provider drives the whole UI with no network/key:
+  `peregrine web --provider mock`.
 
 ## Perf targets (gated, not hoped for)
 
@@ -203,8 +324,8 @@ server-side at egress). Guardrails stay outside the agent.
 - Nested tool calls not implemented (no v0.1 tool needs them; `ToolCtx` can gain
   them without core changes). JSON Schema validation is light only (object +
   required fields); full validation needs a validator crate.
-- `ask` verdict denies in all modes, including interactive; approval prompting
-  needs a UI prompt path (the `before_tool_call` hook exists for it).
+- `ask` verdict denied in all modes in v0.1; fixed in v0.2 by the web
+  console's ask policy (below). CLI modes still fail closed on ask.
 - No cost budgets in v0.1 (no pricing source; nothing is priced at $0 because
   there is no cost accounting at all). No `--fork` CLI flag yet (format
   supports it). Stored-credential write path not implemented (read only).

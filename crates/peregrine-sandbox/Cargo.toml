@@ -1,0 +1,27 @@
+[package]
+name = "peregrine-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kiri-style fast sandbox for Peregrine tool execution (SandboxOps)"
+repository.workspace = true
+
+[dependencies]
+peregrine-core.workspace = true
+peregrine-tools.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-stream.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[example]]
+name = "bench"
+path = "examples/bench.rs"

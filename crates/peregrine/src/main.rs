@@ -18,7 +18,9 @@ use peregrine_core::{
     EVENT_CHANNEL_CAPACITY,
 };
 use peregrine_llm::{ClientOptions, ProviderKind, create_client};
+use peregrine_sandbox::{SandboxBackend, SandboxConfig, SandboxOps};
 use peregrine_tools::{LocalOps, register_builtin};
+use peregrine_web::{AgentFactory, WebConfig, WebServer};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::{Mutex, mpsc};
 
@@ -30,14 +32,25 @@ USAGE:
     peregrine [OPTIONS] [PROMPT]
     peregrine --print [OPTIONS] <PROMPT>
     peregrine --json [OPTIONS] <PROMPT>
+    peregrine web [OPTIONS]            local web console (127.0.0.1, token auth)
 
 OPTIONS:
     --provider <name>   mock | openai-compatible | anthropic (default: mock)
     --model <model>     model id (default: provider default)
     --session <id|path> resume a session (default: start a new one)
     --cwd <dir>         working directory (default: current directory)
+    --sandbox <mode>    tool sandbox: local | kiri-style | bwrap | docker | off
+                        (default: local — tools run on the host, as in v0.1;
+                        kiri-style confines bash to the working directory)
     --print             run once, print the final text, exit
     --json              stream NDJSON events on stdout
+    --port <n>          web console port (default: ephemeral, printed in URL)
+    --no-open           web: do not open the browser automatically
+    --ask-tools <list>  web: tools gated by guardrail ask, comma-separated
+                        (default: bash,write,edit; empty = none). Ask is
+                        auto-resolved, never human-approved: allowed
+                        under a real sandbox, denied without one.
+                        Web mode defaults --sandbox to kiri-style.
     --help              print this help
     --version           print the version
 
@@ -45,6 +58,7 @@ EXAMPLES:
     peregrine --print --provider mock \"list the files\"
     peregrine --provider openai-compatible --print \"fix the failing test\"
     peregrine                       # interactive REPL
+    peregrine web --provider mock   # web console demo, no API key needed
 ";
 
 #[derive(Debug, Default)]
@@ -53,8 +67,13 @@ struct Args {
     model: Option<String>,
     session: Option<String>,
     cwd: Option<PathBuf>,
+    sandbox: Option<String>,
     print: bool,
     json: bool,
+    web: bool,
+    port: u16,
+    no_open: bool,
+    ask_tools: Option<String>,
     prompt: Option<String>,
 }
 
@@ -64,7 +83,12 @@ fn parse_args() -> Result<Args, String> {
         ..Default::default()
     };
     let mut positional: Vec<String> = Vec::new();
-    let mut it = std::env::args().skip(1).peekable();
+    let mut raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("web") {
+        args.web = true;
+        raw.remove(0);
+    }
+    let mut it = raw.into_iter().peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--help" | "-h" => {
@@ -77,6 +101,20 @@ fn parse_args() -> Result<Args, String> {
             }
             "--print" => args.print = true,
             "--json" => args.json = true,
+            "--no-open" => args.no_open = true,
+            "--port" => {
+                args.port = it
+                    .next()
+                    .ok_or_else(|| "--port needs a value".to_string())?
+                    .parse()
+                    .map_err(|_| "--port must be a number 0-65535".to_string())?;
+            }
+            "--ask-tools" => {
+                args.ask_tools = Some(
+                    it.next()
+                        .ok_or_else(|| "--ask-tools needs a value".to_string())?,
+                );
+            }
             "--provider" => {
                 args.provider = it
                     .next()
@@ -99,6 +137,12 @@ fn parse_args() -> Result<Args, String> {
                     it.next().ok_or_else(|| "--cwd needs a value".to_string())?,
                 ));
             }
+            "--sandbox" => {
+                args.sandbox = Some(
+                    it.next()
+                        .ok_or_else(|| "--sandbox needs a value".to_string())?,
+                );
+            }
             _ if arg.starts_with("--provider=") => {
                 args.provider = arg.trim_start_matches("--provider=").to_string();
             }
@@ -110,6 +154,18 @@ fn parse_args() -> Result<Args, String> {
             }
             _ if arg.starts_with("--cwd=") => {
                 args.cwd = Some(PathBuf::from(arg.trim_start_matches("--cwd=")));
+            }
+            _ if arg.starts_with("--sandbox=") => {
+                args.sandbox = Some(arg.trim_start_matches("--sandbox=").to_string());
+            }
+            _ if arg.starts_with("--port=") => {
+                args.port = arg
+                    .trim_start_matches("--port=")
+                    .parse()
+                    .map_err(|_| "--port must be a number 0-65535".to_string())?;
+            }
+            _ if arg.starts_with("--ask-tools=") => {
+                args.ask_tools = Some(arg.trim_start_matches("--ask-tools=").to_string());
             }
             _ if arg.starts_with('-') => {
                 return Err(format!("unknown flag: {arg}"));
@@ -156,7 +212,38 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         Some(dir) => dir.canonicalize()?,
         None => std::env::current_dir()?,
     };
-    let ops = Arc::new(LocalOps::new(cwd.clone())?);
+    // Web mode defaults to the kiri-style sandbox: the sandbox IS the
+    // authorization boundary, so the console runs confined unless Leo
+    // explicitly picks local/off (then ask-gated tools auto-deny).
+    let effective_sandbox: Option<String> = match (&args.sandbox, args.web) {
+        (None, true) => Some("kiri-style".to_string()),
+        (other, _) => other.clone(),
+    };
+    let ops: Arc<dyn peregrine_core::Ops> = match &effective_sandbox {
+        None => Arc::new(LocalOps::new(cwd.clone())?),
+        Some(mode) => {
+            let backend = SandboxBackend::parse(mode)?;
+            match backend {
+                None => Arc::new(LocalOps::new(cwd.clone())?),
+                Some(backend) => {
+                    // Fail closed: a sandbox that cannot be built is an
+                    // error, never a silent fall back to the host.
+                    let sandbox =
+                        SandboxOps::new(SandboxConfig::new(cwd.clone(), backend))?;
+                    sandbox.warm_up().await;
+                    let info = sandbox.info();
+                    eprintln!(
+                        "sandbox: {:?} (limits: {}, /proc: {}, user namespaces: {})",
+                        info.backend,
+                        info.limit_mechanism,
+                        if info.proc_mounted { "mounted" } else { "unavailable" },
+                        info.user_namespaces
+                    );
+                    Arc::new(sandbox)
+                }
+            }
+        }
+    };
     let ctx = ToolCtx::new(cwd.clone(), ops);
     let mut registry = ToolRegistry::new();
     register_builtin(&mut registry);
@@ -174,6 +261,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             api_key: None,
         },
     )?;
+
+    if args.web {
+        return run_web(&args, &effective_sandbox, cwd, ctx, registry, client, model).await;
+    }
 
     let interactive = args.prompt.is_none() && !args.print && !args.json;
     let (tx, rx) = mpsc::channel::<AgentEvent>(EVENT_CHANNEL_CAPACITY);
@@ -295,6 +386,96 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         drain.await?;
     }
     Ok(())
+}
+
+/// Web console mode: same provider/model/sandbox/cwd config as the
+/// CLI, served as a local-only token-auth workbench. The factory
+/// closure is the whole integration: each web run builds a fresh
+/// Agent exactly like a CLI run, plus the approval hook the web
+/// layer installs. Guardrails are interactive here because the
+/// ask auto-resolves by sandbox presence (no human approval: the
+/// sandbox IS the authorization boundary); ask_tools defaults to
+/// the mutating tools.
+async fn run_web(
+    args: &Args,
+    effective_sandbox: &Option<String>,
+    cwd: PathBuf,
+    ctx: ToolCtx,
+    registry: ToolRegistry,
+    client: Arc<dyn peregrine_core::LlmClient>,
+    model: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let session_dir = default_session_dir()
+        .ok_or("no session directory (HOME unset); cannot start web console")?;
+    let ask_tools: Vec<String> = match &args.ask_tools {
+        None => vec!["bash".into(), "write".into(), "edit".into()],
+        Some(list) => list
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    };
+    let model_label = model.clone();
+    let registry = Arc::new(registry);
+    let factory_ask_tools = ask_tools.clone();
+    let factory: AgentFactory = Arc::new(move |tx, hooks| {
+        let mut guardrails = Guardrails::new(Budgets::default(), true);
+        guardrails.ask_tools = factory_ask_tools.clone();
+        Agent::new(
+            client.clone(),
+            registry.clone(),
+            ctx.clone(),
+            model.clone(),
+            default_sections(),
+            guardrails,
+            hooks,
+            Some(tx),
+        )
+    });
+    let server = WebServer::bind(
+        WebConfig {
+            port: args.port,
+            session_dir,
+            provider: args.provider.clone(),
+            model: model_label,
+            sandbox: effective_sandbox
+                .clone()
+                .unwrap_or_else(|| "local".to_string()),
+            cwd: cwd.to_string_lossy().into_owned(),
+            ask_tools,
+            ask_auto_allow: matches!(
+                effective_sandbox.as_deref(),
+                Some("kiri-style" | "bwrap" | "docker")
+            ),
+            initial_session: args.session.clone(),
+        },
+        factory,
+    )
+    .await?;
+    // The token is printed exactly once, here, inside the URL.
+    let url = server.url();
+    println!("peregrine web: {url}");
+    println!("(loopback only; the token in this URL is the credential — do not share it)");
+    if !args.no_open {
+        open_browser(&url);
+    }
+    server.serve().await?;
+    Ok(())
+}
+
+/// Best-effort browser open; failure is silent (URL is printed).
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let cmd = ("open", vec![url]);
+    #[cfg(target_os = "windows")]
+    let cmd = ("cmd", vec!["/C", "start", "", url]);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let cmd = ("xdg-open", vec![url]);
+    let _ = std::process::Command::new(cmd.0)
+        .args(cmd.1)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// Find a session file by id (`<dir>/*_<id>.jsonl`) or by path.
