@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use futures::Stream;
 use peregrine_core::CmdChunk;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt};
 use tokio::sync::oneshot;
 
 /// Kill a process and its whole process group (the child calls
@@ -63,6 +63,45 @@ impl SpawnedChild {
 impl Drop for SpawnedChild {
     fn drop(&mut self) {
         kill_tree(self.pid);
+        if let Some(run_dir) = self.run_dir.take() {
+            remove_run_dir_on_drop(run_dir);
+        }
+    }
+}
+
+fn remove_run_dir_on_drop(path: PathBuf) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let _ = tokio::fs::remove_dir_all(path).await;
+        });
+    } else {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+pub(crate) struct RunDirCleanup(Option<PathBuf>);
+
+impl RunDirCleanup {
+    pub(crate) fn new(path: Option<PathBuf>) -> Self {
+        Self(path)
+    }
+
+    pub(crate) fn keep(mut self) {
+        self.0.take();
+    }
+
+    async fn remove(mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::fs::remove_dir_all(path).await;
+        }
+    }
+}
+
+impl Drop for RunDirCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            remove_run_dir_on_drop(path);
+        }
     }
 }
 
@@ -154,7 +193,7 @@ pub fn stream_child(
         let stdout = child.stdout.take().expect("spawned child has stdout");
         let stderr = child.stderr.take().expect("spawned child has stderr");
         let mut exit_rx = child.exit_rx.take().expect("spawned child has wait channel");
-        let run_dir = child.run_dir.take();
+        let run_dir = RunDirCleanup::new(child.run_dir.take());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<CmdChunk>(64);
         {
             let tx = tx.clone();
@@ -185,6 +224,7 @@ pub fn stream_child(
             }
         }
         if timed_out {
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut exit_rx).await;
             child.disarm();
             yield CmdChunk::Exit(None);
         } else {
@@ -197,9 +237,7 @@ pub fn stream_child(
             child.disarm();
             yield CmdChunk::Exit(code);
         }
-        if let Some(dir) = run_dir {
-            let _ = tokio::fs::remove_dir_all(dir).await;
-        }
+        run_dir.remove().await;
         // `child` drops here; it is disarmed, so no signal is sent.
     })
 }
@@ -213,30 +251,47 @@ pub async fn collect_child(
     let pid = child.pid;
     let mut stdout = child.stdout.take().expect("spawned child has stdout");
     let mut stderr = child.stderr.take().expect("spawned child has stderr");
-    let mut exit_rx = child.exit_rx.take().expect("spawned child has wait channel");
-    let run_dir = child.run_dir.take();
-    let out_fut = async {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf).await;
-        buf
+    let mut exit_rx = child
+        .exit_rx
+        .take()
+        .expect("spawned child has wait channel");
+    let run_dir = RunDirCleanup::new(child.run_dir.take());
+    let read_and_wait = async {
+        let out_fut = async {
+            let mut buf = Vec::new();
+            stdout.read_to_end(&mut buf).await.map(|_| buf)
+        };
+        let err_fut = async {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).await.map(|_| buf)
+        };
+        let (out, err) = tokio::try_join!(out_fut, err_fut)?;
+        let code = (&mut exit_rx)
+            .await
+            .map_err(|_| io::Error::other("sandbox child wait task ended unexpectedly"))?;
+        Ok::<_, io::Error>((code, out, err))
     };
-    let err_fut = async {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf).await;
-        buf
-    };
-    let (out, err) = tokio::join!(out_fut, err_fut);
-    let code = match tokio::time::timeout(timeout, &mut exit_rx).await {
-        Ok(Ok(c)) => c,
-        Ok(Err(_)) => None,
+    let result = tokio::time::timeout(timeout, read_and_wait).await;
+    let result = match result {
+        Ok(result) => result,
         Err(_) => {
             kill_tree(pid);
-            None
+            // Reap the child before releasing its run directory. The
+            // wait task owns the pidfd and will finish after SIGKILL.
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut exit_rx).await;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "sandbox command timed out",
+            ))
         }
     };
-    child.disarm();
-    if let Some(dir) = run_dir {
-        let _ = tokio::fs::remove_dir_all(dir).await;
+    if result.is_ok()
+        || result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)
+    {
+        child.disarm();
     }
-    Ok((code, out, err))
+    run_dir.remove().await;
+    result
 }

@@ -9,20 +9,20 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use peregrine_core::{
-    Agent, AgentControl, AgentError, AgentEvent, AgentOutcome, Budgets, Guardrails, Hooks,
-    Message, RunStatus, SessionLog, SystemSection, ToolCtx, ToolRegistry, default_session_dir,
+    default_session_dir, Agent, AgentControl, AgentError, AgentEvent, AgentOutcome, Budgets,
+    Guardrails, Hooks, Message, RunStatus, SessionLog, SystemSection, ToolCtx, ToolRegistry,
     EVENT_CHANNEL_CAPACITY,
 };
-use peregrine_llm::{ClientOptions, ProviderKind, create_client};
+use peregrine_llm::{create_client, ClientOptions, ProviderKind};
 use peregrine_sandbox::{SandboxBackend, SandboxConfig, SandboxOps};
-use peregrine_tools::{LocalOps, register_builtin};
+use peregrine_tools::{register_builtin, LocalOps};
 use peregrine_web::{AgentFactory, WebConfig, WebServer};
 use tokio::io::AsyncBufReadExt;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{mpsc, Mutex};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -42,6 +42,8 @@ OPTIONS:
     --sandbox <mode>    tool sandbox: local | kiri-style | bwrap | docker | off
                         (default: local — tools run on the host, as in v0.1;
                         kiri-style confines bash to the working directory)
+    --task-workspace    copy the project to a fresh writable workspace and
+                        report its path (requires a sandbox; one-shot or web)
     --print             run once, print the final text, exit
     --json              stream NDJSON events on stdout
     --port <n>          web console port (default: ephemeral, printed in URL)
@@ -68,6 +70,7 @@ struct Args {
     session: Option<String>,
     cwd: Option<PathBuf>,
     sandbox: Option<String>,
+    task_workspace: bool,
     print: bool,
     json: bool,
     web: bool,
@@ -101,6 +104,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--print" => args.print = true,
             "--json" => args.json = true,
+            "--task-workspace" => args.task_workspace = true,
             "--no-open" => args.no_open = true,
             "--port" => {
                 args.port = it
@@ -219,6 +223,19 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         (None, true) => Some("kiri-style".to_string()),
         (other, _) => other.clone(),
     };
+    if args.task_workspace && !args.web && !args.print && !args.json {
+        return Err("--task-workspace requires --print, --json, or web mode".into());
+    }
+    if args.task_workspace
+        && !matches!(
+            effective_sandbox.as_deref(),
+            Some("kiri-style" | "bwrap" | "docker")
+        )
+    {
+        return Err("--task-workspace requires an active sandbox backend".into());
+    }
+    let use_task_workspace = args.task_workspace || args.web;
+    let mut effective_cwd = cwd.clone();
     let ops: Arc<dyn peregrine_core::Ops> = match &effective_sandbox {
         None => Arc::new(LocalOps::new(cwd.clone())?),
         Some(mode) => {
@@ -228,15 +245,24 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
                 Some(backend) => {
                     // Fail closed: a sandbox that cannot be built is an
                     // error, never a silent fall back to the host.
-                    let sandbox =
-                        SandboxOps::new(SandboxConfig::new(cwd.clone(), backend))?;
+                    let mut config = SandboxConfig::new(cwd.clone(), backend);
+                    config.task_workspace = use_task_workspace;
+                    let sandbox = SandboxOps::new(config)?;
+                    effective_cwd = sandbox.workspace_path().to_path_buf();
+                    if use_task_workspace {
+                        eprintln!("task workspace: {}", effective_cwd.display());
+                    }
                     sandbox.warm_up().await;
                     let info = sandbox.info();
                     eprintln!(
                         "sandbox: {:?} (limits: {}, /proc: {}, user namespaces: {})",
                         info.backend,
                         info.limit_mechanism,
-                        if info.proc_mounted { "mounted" } else { "unavailable" },
+                        if info.proc_mounted {
+                            "mounted"
+                        } else {
+                            "unavailable"
+                        },
                         info.user_namespaces
                     );
                     Arc::new(sandbox)
@@ -244,7 +270,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
-    let ctx = ToolCtx::new(cwd.clone(), ops);
+    let ctx = ToolCtx::new(effective_cwd.clone(), ops);
     let mut registry = ToolRegistry::new();
     register_builtin(&mut registry);
 
@@ -263,7 +289,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     if args.web {
-        return run_web(&args, &effective_sandbox, cwd, ctx, registry, client, model).await;
+        return run_web(
+            &args,
+            &effective_sandbox,
+            effective_cwd,
+            ctx,
+            registry,
+            client,
+            model,
+        )
+        .await;
     }
 
     let interactive = args.prompt.is_none() && !args.print && !args.json;
@@ -354,10 +389,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 
     if one_shot {
         drop(exit_rx);
-        let prompt = args
-            .prompt
-            .clone()
-            .ok_or("--print/--json needs a prompt")?;
+        let prompt = args.prompt.clone().ok_or("--print/--json needs a prompt")?;
         let before = agent.lock().await.messages().len();
         running.store(true, Ordering::SeqCst);
         let outcome = agent.lock().await.prompt(prompt).await;
@@ -446,7 +478,7 @@ async fn run_web(
             ask_auto_allow: matches!(
                 effective_sandbox.as_deref(),
                 Some("kiri-style" | "bwrap" | "docker")
-            ),
+            ) && (args.task_workspace || args.web),
             initial_session: args.session.clone(),
         },
         factory,
@@ -586,13 +618,8 @@ async fn drain_events(
                     print!("{text}");
                     let _ = std::io::stdout().flush();
                 }
-                AgentEvent::ToolExecutionEnd {
-                    name, is_error, ..
-                } => {
-                    println!(
-                        "[tool {name} {}]",
-                        if is_error { "error" } else { "ok" }
-                    );
+                AgentEvent::ToolExecutionEnd { name, is_error, .. } => {
+                    println!("[tool {name} {}]", if is_error { "error" } else { "ok" });
                 }
                 _ => {}
             }

@@ -66,13 +66,27 @@ impl std::error::Error for AgentError {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    AgentStart { model: String },
-    AgentEnd { status: RunStatus, usage: Usage },
-    TurnStart { turn: usize },
-    TurnEnd { turn: usize },
+    AgentStart {
+        model: String,
+    },
+    AgentEnd {
+        status: RunStatus,
+        usage: Usage,
+    },
+    TurnStart {
+        turn: usize,
+    },
+    TurnEnd {
+        turn: usize,
+    },
     MessageStart,
-    MessageUpdate { text_delta: String, thinking: bool },
-    MessageEnd { text: String },
+    MessageUpdate {
+        text_delta: String,
+        thinking: bool,
+    },
+    MessageEnd {
+        text: String,
+    },
     ToolExecutionStart {
         id: String,
         name: String,
@@ -82,7 +96,10 @@ pub enum AgentEvent {
         #[serde(default)]
         args: serde_json::Value,
     },
-    ToolExecutionUpdate { id: String, text: String },
+    ToolExecutionUpdate {
+        id: String,
+        text: String,
+    },
     ToolExecutionEnd {
         id: String,
         name: String,
@@ -111,8 +128,7 @@ pub enum TurnDecision {
 }
 
 /// Hook type aliases (kept short so the `Hooks` struct stays readable).
-pub type BeforeToolCallHook =
-    Arc<dyn Fn(&str, &serde_json::Value) -> BeforeToolCall + Send + Sync>;
+pub type BeforeToolCallHook = Arc<dyn Fn(&str, &serde_json::Value) -> BeforeToolCall + Send + Sync>;
 pub type AfterToolCallHook = Arc<dyn Fn(&str, &ToolResult) -> Option<ToolResult> + Send + Sync>;
 pub type FinishTurnHook = Arc<dyn Fn() -> TurnDecision + Send + Sync>;
 pub type PrepareRequestHook = Arc<dyn Fn(&mut Vec<Message>) + Send + Sync>;
@@ -173,6 +189,7 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 pub struct AgentControl {
     steer_queue: std::sync::Mutex<VecDeque<Message>>,
     cancelled: AtomicBool,
+    cancelled_notify: tokio::sync::Notify,
 }
 
 impl AgentControl {
@@ -180,6 +197,7 @@ impl AgentControl {
         Self {
             steer_queue: std::sync::Mutex::new(VecDeque::new()),
             cancelled: AtomicBool::new(false),
+            cancelled_notify: tokio::sync::Notify::new(),
         }
     }
 
@@ -195,6 +213,7 @@ impl AgentControl {
     /// and at stream poll time.
     pub fn abort(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.cancelled_notify.notify_one();
     }
 
     /// True when an abort was requested.
@@ -434,7 +453,9 @@ impl Agent {
 
                 self.turns += 1;
                 let turn = self.turns;
-                if self.guardrails.evaluate(GuardrailAction::TurnStart { turn })
+                if self
+                    .guardrails
+                    .evaluate(GuardrailAction::TurnStart { turn })
                     == Verdict::Deny
                 {
                     status = RunStatus::MaxTurnsExceeded;
@@ -449,11 +470,7 @@ impl Agent {
                     Some(hook) => hook(self.messages.clone()),
                     None => self.messages.clone(),
                 };
-                let req = LlmRequest::new(
-                    self.model.clone(),
-                    request_messages,
-                    self.tools.defs(),
-                );
+                let req = LlmRequest::new(self.model.clone(), request_messages, self.tools.defs());
                 // The turn deadline bounds the WHOLE turn: the model
                 // stream and the tool calls that follow it. A tool call
                 // gets at most the remaining turn time, and at most the
@@ -462,31 +479,34 @@ impl Agent {
                 let turn_deadline = tokio::time::Instant::now() + turn_timeout;
 
                 self.emit(AgentEvent::MessageStart);
-                let acc = match tokio::time::timeout_at(turn_deadline, self.collect_stream(&req))
-                    .await
-                {
-                    Ok(acc) => acc,
-                    Err(_) => {
-                        self.emit(AgentEvent::TurnEnd { turn });
-                        status = RunStatus::Error(format!(
-                            "turn {turn} timed out after {}s",
-                            turn_timeout.as_secs()
-                        ));
-                        break 'outer;
-                    }
-                };
+                let acc =
+                    match tokio::time::timeout_at(turn_deadline, self.collect_stream(&req)).await {
+                        Ok(acc) => acc,
+                        Err(_) => {
+                            self.emit(AgentEvent::TurnEnd { turn });
+                            status = RunStatus::Error(format!(
+                                "turn {turn} timed out after {}s",
+                                turn_timeout.as_secs()
+                            ));
+                            break 'outer;
+                        }
+                    };
                 self.usage.add(acc.usage);
 
                 match acc.stop_reason {
                     Some(StopReason::Error) => {
                         let msg = acc.error.unwrap_or_else(|| "provider error".to_string());
-                        self.emit(AgentEvent::MessageEnd { text: String::new() });
+                        self.emit(AgentEvent::MessageEnd {
+                            text: String::new(),
+                        });
                         self.emit(AgentEvent::TurnEnd { turn });
                         status = RunStatus::Error(msg);
                         break 'outer;
                     }
                     Some(StopReason::Aborted) => {
-                        self.emit(AgentEvent::MessageEnd { text: String::new() });
+                        self.emit(AgentEvent::MessageEnd {
+                            text: String::new(),
+                        });
                         self.emit(AgentEvent::TurnEnd { turn });
                         status = RunStatus::Aborted;
                         break 'outer;
@@ -524,9 +544,7 @@ impl Agent {
                             .iter()
                             .map(|(id, name, args)| (id.as_str(), name.as_str(), args))
                             .collect();
-                        let results = self
-                            .execute_tool_calls(&call_refs, turn_deadline)
-                            .await;
+                        let results = self.execute_tool_calls(&call_refs, turn_deadline).await;
                         for ((id, _, _), result) in owned_calls.iter().zip(results) {
                             self.messages.push(Message::ToolResult {
                                 call_id: id.clone(),
@@ -577,14 +595,26 @@ impl Agent {
     async fn collect_stream(&self, req: &LlmRequest) -> StreamAccumulator {
         let mut stream = self.client.stream(req.clone());
         let mut acc = StreamAccumulator::new();
-        while let Some(event) = stream.next().await {
-            if self.control.is_cancelled() {
-                let _ = acc.feed(LlmEvent::Done {
-                    usage: acc.usage,
-                    stop_reason: StopReason::Aborted,
-                });
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = self.cancelled_wait() => {
+                    let _ = acc.feed(LlmEvent::Done {
+                        usage: acc.usage,
+                        stop_reason: StopReason::Aborted,
+                    });
+                    break;
+                }
+                event = stream.next() => event,
+            };
+            let Some(event) = event else {
+                if acc.stop_reason.is_none() {
+                    let _ = acc.feed(LlmEvent::Error {
+                        message: "provider stream ended without a terminal event".to_string(),
+                    });
+                }
                 break;
-            }
+            };
             match &event {
                 LlmEvent::TextDelta { text } => self.emit(AgentEvent::MessageUpdate {
                     text_delta: text.clone(),
@@ -694,9 +724,8 @@ impl Agent {
         // Each call gets the shorter of the per-tool budget and the time
         // left in the turn, so the turn deadline bounds tool execution.
         let tool_timeout = self.guardrails.budgets.tool_timeout;
-        let call_timeout = tool_timeout.min(
-            turn_deadline.saturating_duration_since(tokio::time::Instant::now()),
-        );
+        let call_timeout =
+            tool_timeout.min(turn_deadline.saturating_duration_since(tokio::time::Instant::now()));
         let this: &Agent = self;
         let futures: Vec<_> = prepared
             .iter()
@@ -720,7 +749,7 @@ impl Agent {
             if self.control.is_cancelled() {
                 return;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            self.control.cancelled_notify.notified().await;
         }
     }
 
@@ -782,11 +811,7 @@ impl Agent {
             name: name.to_string(),
             is_error: result.is_error,
             duration_ms: started.elapsed().as_millis() as u64,
-            result_preview: result
-                .content
-                .chars()
-                .take(RESULT_PREVIEW_CHARS)
-                .collect(),
+            result_preview: result.content.chars().take(RESULT_PREVIEW_CHARS).collect(),
         });
         result
     }
@@ -842,17 +867,12 @@ mod tests {
             &self,
             _req: LlmRequest,
         ) -> std::pin::Pin<Box<dyn futures::Stream<Item = LlmEvent> + Send + '_>> {
-            let events = self
-                .scripts
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| {
-                    vec![LlmEvent::Done {
-                        usage: Usage::default(),
-                        stop_reason: StopReason::Stop,
-                    }]
-                });
+            let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
+                vec![LlmEvent::Done {
+                    usage: Usage::default(),
+                    stop_reason: StopReason::Stop,
+                }]
+            });
             Box::pin(stream::iter(events))
         }
     }
@@ -1115,6 +1135,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_stream_without_terminal_event_is_an_error() {
+        let mut agent = test_agent(vec![vec![LlmEvent::TextDelta {
+            text: "partial response".to_string(),
+        }]]);
+        let outcome = agent.prompt("hello".to_string()).await.unwrap();
+
+        assert!(matches!(
+            outcome.status,
+            RunStatus::Error(message) if message.contains("without a terminal event")
+        ));
+    }
+
+    #[tokio::test]
     async fn length_stop_reason_fails_tool_calls() {
         let mut agent = test_agent(vec![vec![
             LlmEvent::ToolCallDelta {
@@ -1171,12 +1204,7 @@ mod tests {
         // The model keeps issuing the identical bash call; the third
         // identical call must be denied by the guardrail.
         let script = || tool_call_script();
-        let mut agent = test_agent(vec![
-            script(),
-            script(),
-            script(),
-            text_script("giving up"),
-        ]);
+        let mut agent = test_agent(vec![script(), script(), script(), text_script("giving up")]);
         let outcome = agent.prompt("ls".to_string()).await.unwrap();
         assert_eq!(outcome.status, RunStatus::Completed);
         assert_eq!(outcome.tool_calls, 2, "third identical call denied");
@@ -1247,9 +1275,7 @@ mod tests {
             let mut agent = test_agent(vec![tool_call_script(), text_script("ok")]);
             agent.guardrails.interactive = true;
             agent.guardrails.ask_tools = vec!["bash".to_string()];
-            agent.hooks.approval = Some(Arc::new(move |_, _| {
-                Box::pin(async move { approve })
-            }));
+            agent.hooks.approval = Some(Arc::new(move |_, _| Box::pin(async move { approve })));
             let outcome = agent.prompt("ls".to_string()).await.unwrap();
             assert_eq!(outcome.status, RunStatus::Completed);
             assert_eq!(outcome.tool_calls, if approve { 1 } else { 0 });

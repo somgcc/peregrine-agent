@@ -52,8 +52,11 @@ impl FromStr for SandboxBackend {
 #[derive(Debug, Clone)]
 pub struct SandboxConfig {
     /// The agent's working directory on the host. Bind-mounted read-write
-    /// at `/work` inside the sandbox; every tool path resolves under it.
+    /// at `/work` inside the sandbox unless `task_workspace` is enabled.
     pub cwd: PathBuf,
+    /// Copy `cwd` into a fresh per-SandboxOps workspace before execution.
+    /// The copied workspace is retained for the caller to inspect/adopt.
+    pub task_workspace: bool,
     /// Where the supervisor keeps its rootfs cache and per-run dirs.
     /// Defaults to the system temp dir + `peregrine-sandbox`.
     pub state_dir: PathBuf,
@@ -86,6 +89,7 @@ impl SandboxConfig {
     pub fn new(cwd: PathBuf, backend: SandboxBackend) -> Self {
         Self {
             cwd,
+            task_workspace: false,
             state_dir: std::env::temp_dir().join("peregrine-sandbox"),
             backend,
             memory_bytes: 512 * 1024 * 1024,
@@ -107,6 +111,12 @@ impl SandboxConfig {
 
     pub fn docker(cwd: PathBuf) -> Self {
         Self::new(cwd, SandboxBackend::Docker)
+    }
+
+    /// Use a fresh writable copy of the input project for this task.
+    pub fn with_task_workspace(mut self) -> Self {
+        self.task_workspace = true;
+        self
     }
 
     /// Directory holding the prepared minimal rootfs (the overlay lower).
