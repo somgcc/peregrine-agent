@@ -310,8 +310,9 @@ fn spawn_shell(cmd: &str, cwd: &Path) -> io::Result<tokio::process::Child> {
 
 #[cfg(not(unix))]
 fn spawn_shell(cmd: &str, cwd: &Path) -> io::Result<tokio::process::Child> {
-    tokio::process::Command::new("sh")
-        .arg("-c")
+    // Stock Windows has no `sh`; cmd.exe is the shell that exists.
+    tokio::process::Command::new("cmd")
+        .arg("/C")
         .arg(cmd)
         .current_dir(cwd)
         .stdout(std::process::Stdio::piped())
@@ -405,6 +406,7 @@ pub fn unified_diff(path: &Path, old: &str, new: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn dangling_symlink_is_not_treated_as_missing_path() {
         let dir = tempfile::tempdir().unwrap();

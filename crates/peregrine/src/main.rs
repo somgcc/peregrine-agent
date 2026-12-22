@@ -219,8 +219,15 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // Web mode defaults to the kiri-style sandbox: the sandbox IS the
     // authorization boundary, so the console runs confined unless Leo
     // explicitly picks local/off (then ask-gated tools auto-deny).
+    // Web default: kiri-style sandbox on Linux; on macOS/Windows the
+    // sandbox backends do not exist, so default to local execution
+    // (ask-gated tools then auto-deny, same as --sandbox local).
+    #[cfg(target_os = "linux")]
+    let web_default_sandbox = "kiri-style";
+    #[cfg(not(target_os = "linux"))]
+    let web_default_sandbox = "local";
     let effective_sandbox: Option<String> = match (&args.sandbox, args.web) {
-        (None, true) => Some("kiri-style".to_string()),
+        (None, true) => Some(web_default_sandbox.to_string()),
         (other, _) => other.clone(),
     };
     if args.task_workspace && !args.web && !args.print && !args.json {

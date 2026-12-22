@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 //! Integration tests for `SandboxOps`: confinement, network-off,
 //! limits, streaming, timeouts, and the file operations. These run
 //! against the real sandbox on this machine (kiri-style as root, bwrap

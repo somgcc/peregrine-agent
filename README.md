@@ -20,6 +20,13 @@ It is built by studying two excellent references and taking the best of each:
 
 See [`DESIGN.md`](DESIGN.md) for the full design.
 
+## Install
+
+Prebuilt binaries for Linux, macOS (arm64 + x86_64), and Windows are on the
+[Releases](https://github.com/somgcc/peregrine-agent/releases) page — download,
+unpack, run `peregrine`. The sandbox backends are Linux-only; on macOS and
+Windows the agent runs with local tool execution (`--sandbox local`).
+
 ## Quickstart
 
 ```sh
