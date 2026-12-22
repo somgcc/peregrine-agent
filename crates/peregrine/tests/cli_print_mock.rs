@@ -36,10 +36,7 @@ fn print_mock_runs_full_turn_with_tool_call() {
 #[test]
 fn json_mode_emits_ndjson_events() {
     let dir = tempfile::tempdir().unwrap();
-    let out = run_cli(
-        dir.path(),
-        &["--json", "--provider", "mock", "hello"],
-    );
+    let out = run_cli(dir.path(), &["--json", "--provider", "mock", "hello"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut saw_start = false;
@@ -69,4 +66,15 @@ fn print_without_prompt_fails() {
     let dir = tempfile::tempdir().unwrap();
     let out = run_cli(dir.path(), &["--print", "--provider", "mock"]);
     assert!(!out.status.success());
+}
+
+#[test]
+fn task_workspace_requires_an_isolated_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_cli(
+        dir.path(),
+        &["--task-workspace", "--print", "--provider", "mock", "hello"],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires an active sandbox"));
 }

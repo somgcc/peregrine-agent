@@ -178,8 +178,7 @@ async fn kiri_style_timeout_kills_the_command() {
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     let start = Instant::now();
-    let (_out, _err, code) =
-        run_collect(&ops, "sleep 30", Some(Duration::from_secs(1))).await;
+    let (_out, _err, code) = run_collect(&ops, "sleep 30", Some(Duration::from_secs(1))).await;
     assert_eq!(code, None, "a timed-out command reports no exit code");
     assert!(
         start.elapsed() < Duration::from_secs(10),
@@ -206,7 +205,10 @@ async fn kiri_style_file_roundtrip_through_the_sandbox() {
         .unwrap();
     assert_eq!(text, "two");
     let diff = ops
-        .edit_file(Path::new("a.txt"), &[("two".to_string(), "TWO".to_string())])
+        .edit_file(
+            Path::new("a.txt"),
+            &[("two".to_string(), "TWO".to_string())],
+        )
         .await
         .unwrap();
     assert!(diff.contains("-two"));
@@ -233,6 +235,36 @@ async fn kiri_style_paths_outside_the_cwd_are_refused() {
         .read_file(Path::new("/etc/passwd"), None, None)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn task_workspace_is_fresh_and_does_not_modify_source_project() {
+    let source = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("input.txt"), "original").unwrap();
+    let mut config = SandboxConfig::kiri_style(source.path().to_path_buf()).with_task_workspace();
+    config.state_dir = state.path().join("state");
+    config.pool_size = 0;
+    let ops = SandboxOps::new(config).unwrap();
+    let workspace = ops.workspace_path().to_path_buf();
+
+    assert_ne!(workspace, source.path());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("input.txt")).unwrap(),
+        "original"
+    );
+    ops.write_file(Path::new("input.txt"), "task change")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(source.path().join("input.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("input.txt")).unwrap(),
+        "task change"
+    );
 }
 
 #[tokio::test]

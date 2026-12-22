@@ -180,6 +180,36 @@ the future server mode.
 - `--print`: run once, print final text, exit.
 - `--json`: NDJSON events on stdout (machine-readable, RPC-friendly).
 - `--provider`, `--model`, `--session` (resume), `--cwd`.
+- `--task-workspace` (one-shot or web with a sandbox): copy the input project
+  into a new writable directory and expose its path to the caller.
+
+## Task-scoped subagent workspace
+
+Peregrine can be invoked as a one-shot subagent by a main agent. In this mode,
+one process invocation handles one task, which may contain multiple model turns
+and tool calls, then returns and exits. Peregrine does not implement the main
+agent's planning or result-adoption policy.
+
+`--task-workspace` is an opt-in mode requiring a real sandbox backend. It
+creates a fresh copy of the input project for the invocation and points all
+tools at that copy. The source project is not writable through the task's
+`/work` mount. The generated workspace is retained after completion; its path
+is printed to stderr so the caller can inspect, adopt, retain, or remove it.
+Symlinks are copied as symlinks, never followed during preparation; special
+files fail workspace preparation. Workspace preparation is measured separately
+from sandbox-ready latency because copying large projects may dominate the
+startup path.
+
+In web mode, a copied workspace is created when a real sandbox backend is
+active and is shared by runs handled by that web-server process. The web server
+does not yet create a distinct project copy per POST `/api/run`; that stricter
+task-by-task lifecycle remains future work.
+
+This mode is distinct from the existing tool-call sandbox mode, which mounts
+the configured `cwd` read-write. The existing behavior is unchanged unless
+`--task-workspace` is selected (or web mode starts with a real sandbox). Network
+and credential configuration are not added by this option; the current
+backend's existing network and environment behavior continues to apply.
 
 ## Phase 2: sandbox extension (as built, v0.2)
 

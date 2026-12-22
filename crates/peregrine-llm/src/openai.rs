@@ -133,7 +133,10 @@ fn interpret_chunk(
                 .unwrap_or(0),
         });
     }
-    let Some(choice) = value.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first())
+    let Some(choice) = value
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
     else {
         return out;
     };
@@ -174,18 +177,14 @@ fn interpret_chunk(
     out
 }
 
-fn finish_to_stop(reason: &str, had_tool_calls: bool) -> StopReason {
+fn finish_to_stop(reason: &str) -> Result<StopReason, String> {
     match reason {
-        "stop" => StopReason::Stop,
-        "length" => StopReason::Length,
-        "tool_calls" => StopReason::ToolUse,
-        _ => {
-            if had_tool_calls {
-                StopReason::ToolUse
-            } else {
-                StopReason::Stop
-            }
-        }
+        "stop" | "content_filter" => Ok(StopReason::Stop),
+        "length" => Ok(StopReason::Length),
+        "tool_calls" => Ok(StopReason::ToolUse),
+        _ => Err(format!(
+            "OpenAI stream ended without a valid finish_reason: {reason:?}"
+        )),
     }
 }
 
@@ -239,7 +238,7 @@ impl LlmClient for OpenAiClient {
             let mut tool_ids: HashMap<usize, String> = HashMap::new();
             let mut usage = Usage::default();
             let mut finish_reason: Option<String> = None;
-            let mut had_tool_calls = false;
+            let mut saw_done = false;
             let mut byte_stream = resp.bytes_stream();
             use futures::StreamExt;
             while let Some(chunk) = byte_stream.next().await {
@@ -252,6 +251,7 @@ impl LlmClient for OpenAiClient {
                 };
                 for event in parser.feed(&bytes) {
                     if event.data.trim() == "[DONE]" {
+                        saw_done = true;
                         continue;
                     }
                     let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
@@ -268,7 +268,6 @@ impl LlmClient for OpenAiClient {
                         yield LlmEvent::TextDelta { text };
                     }
                     for delta in parsed.tool_deltas {
-                        had_tool_calls = true;
                         yield LlmEvent::ToolCallDelta {
                             id: delta.id.unwrap_or_else(|| format!("call_{}", delta.index)),
                             name: delta.name,
@@ -278,7 +277,9 @@ impl LlmClient for OpenAiClient {
                 }
             }
             if let Some(trailing) = parser.finish() {
-                if trailing.data.trim() != "[DONE]" {
+                if trailing.data.trim() == "[DONE]" {
+                    saw_done = true;
+                } else {
                     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&trailing.data) {
                         let parsed = interpret_chunk(&value, &mut tool_ids);
                         if let Some(u) = parsed.usage {
@@ -291,7 +292,6 @@ impl LlmClient for OpenAiClient {
                             yield LlmEvent::TextDelta { text };
                         }
                         for delta in parsed.tool_deltas {
-                            had_tool_calls = true;
                             yield LlmEvent::ToolCallDelta {
                                 id: delta.id.unwrap_or_else(|| format!("call_{}", delta.index)),
                                 name: delta.name,
@@ -301,13 +301,19 @@ impl LlmClient for OpenAiClient {
                     }
                 }
             }
-            yield LlmEvent::Done {
-                usage,
-                stop_reason: finish_to_stop(
-                    finish_reason.as_deref().unwrap_or(""),
-                    had_tool_calls,
-                ),
-            };
+            if !saw_done {
+                yield LlmEvent::Error {
+                    message: "OpenAI stream ended without the [DONE] marker".to_string(),
+                };
+                return;
+            }
+            match finish_reason.as_deref().map(finish_to_stop) {
+                Some(Ok(stop_reason)) => yield LlmEvent::Done { usage, stop_reason },
+                Some(Err(message)) => yield LlmEvent::Error { message },
+                None => yield LlmEvent::Error {
+                    message: "OpenAI stream ended without a finish_reason".to_string(),
+                },
+            }
         })
     }
 }
@@ -345,7 +351,10 @@ mod tests {
         assert_eq!(out[1]["role"], "user");
         assert_eq!(out[2]["role"], "assistant");
         assert_eq!(out[2]["tool_calls"][0]["function"]["name"], "bash");
-        assert_eq!(out[2]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"ls\"}");
+        assert_eq!(
+            out[2]["tool_calls"][0]["function"]["arguments"],
+            "{\"command\":\"ls\"}"
+        );
         assert_eq!(out[3]["role"], "tool");
         assert_eq!(out[3]["tool_call_id"], "c1");
     }
@@ -387,12 +396,8 @@ mod tests {
         let parsed = interpret_chunk(&value, &mut ids);
         assert_eq!(parsed.tool_deltas[0].id.as_deref(), Some("call_1"));
         assert_eq!(parsed.finish_reason.as_deref(), Some("tool_calls"));
-        assert_eq!(
-            finish_to_stop("tool_calls", false),
-            StopReason::ToolUse
-        );
-        assert_eq!(finish_to_stop("length", false), StopReason::Length);
-        assert_eq!(finish_to_stop("", true), StopReason::ToolUse);
-        assert_eq!(finish_to_stop("", false), StopReason::Stop);
+        assert_eq!(finish_to_stop("tool_calls").unwrap(), StopReason::ToolUse);
+        assert_eq!(finish_to_stop("length").unwrap(), StopReason::Length);
+        assert!(finish_to_stop("").is_err());
     }
 }

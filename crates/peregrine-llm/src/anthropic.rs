@@ -60,7 +60,11 @@ pub fn to_anthropic_parts(messages: &[Message]) -> (String, Vec<serde_json::Valu
             Message::User { .. } => {
                 let text = msg.text().unwrap_or_default();
                 if !text.is_empty() {
-                    push("user", serde_json::json!({"type": "text", "text": text}), &mut out);
+                    push(
+                        "user",
+                        serde_json::json!({"type": "text", "text": text}),
+                        &mut out,
+                    );
                 }
             }
             Message::Assistant { content } => {
@@ -121,7 +125,7 @@ pub struct AnthropicInterpreter {
     tool_ids: HashMap<usize, String>,
     usage: Usage,
     stop_reason: Option<String>,
-    had_tool_calls: bool,
+    saw_message_stop: bool,
 }
 
 impl AnthropicInterpreter {
@@ -132,6 +136,9 @@ impl AnthropicInterpreter {
     /// Interpret one event into `LlmEvent`s (usually 0 or 1).
     pub fn interpret(&mut self, event: &SseEvent) -> Vec<LlmEvent> {
         let mut out = Vec::new();
+        if event.event.as_deref() == Some("message_stop") {
+            self.saw_message_stop = true;
+        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.data) else {
             return out;
         };
@@ -163,7 +170,6 @@ impl AnthropicInterpreter {
                         if !id.is_empty() {
                             self.tool_ids.insert(index, id.clone());
                         }
-                        self.had_tool_calls = true;
                         out.push(LlmEvent::ToolCallDelta {
                             id,
                             name: Some(name),
@@ -188,8 +194,7 @@ impl AnthropicInterpreter {
                         }
                     }
                     Some("input_json_delta") => {
-                        if let Some(partial) = delta.get("partial_json").and_then(|p| p.as_str())
-                        {
+                        if let Some(partial) = delta.get("partial_json").and_then(|p| p.as_str()) {
                             let id = self
                                 .tool_ids
                                 .get(&index)
@@ -227,16 +232,24 @@ impl AnthropicInterpreter {
     }
 
     pub fn finish(&self) -> LlmEvent {
+        if !self.saw_message_stop {
+            return LlmEvent::Error {
+                message: "Anthropic stream ended without message_stop".to_string(),
+            };
+        }
         let stop_reason = match self.stop_reason.as_deref() {
             Some("end_turn") => StopReason::Stop,
             Some("max_tokens") => StopReason::Length,
             Some("tool_use") => StopReason::ToolUse,
-            _ => {
-                if self.had_tool_calls {
-                    StopReason::ToolUse
-                } else {
-                    StopReason::Stop
-                }
+            Some(reason) => {
+                return LlmEvent::Error {
+                    message: format!("Anthropic stream ended with unknown stop_reason: {reason}"),
+                };
+            }
+            None => {
+                return LlmEvent::Error {
+                    message: "Anthropic stream ended without a stop_reason".to_string(),
+                };
             }
         };
         LlmEvent::Done {
@@ -395,9 +408,13 @@ mod tests {
             "message_delta",
             serde_json::json!({"delta": {"stop_reason": "tool_use"}}),
         ));
+        interp.interpret(&sse("message_stop", serde_json::json!({})));
         assert!(matches!(
             interp.finish(),
-            LlmEvent::Done { stop_reason: StopReason::ToolUse, .. }
+            LlmEvent::Done {
+                stop_reason: StopReason::ToolUse,
+                ..
+            }
         ));
     }
 
@@ -420,13 +437,23 @@ mod tests {
             "message_delta",
             serde_json::json!({"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}}),
         ));
+        interp.interpret(&sse("message_stop", serde_json::json!({})));
         match interp.finish() {
             LlmEvent::Done { usage, stop_reason } => {
                 assert_eq!(usage.input_tokens, 12);
                 assert_eq!(usage.output_tokens, 4);
                 assert_eq!(stop_reason, StopReason::Stop);
             }
+            LlmEvent::Error { message } => {
+                panic!("unexpected error event: {message}");
+            }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn incomplete_stream_is_not_a_successful_stop() {
+        let interp = AnthropicInterpreter::new();
+        assert!(matches!(interp.finish(), LlmEvent::Error { .. }));
     }
 }

@@ -30,9 +30,7 @@ impl FileLocks {
     async fn lock(&self, path: &Path) -> tokio::sync::OwnedMutexGuard<()> {
         let entry = {
             let mut map = self.inner.lock().await;
-            map.entry(path.to_path_buf())
-                .or_default()
-                .clone()
+            map.entry(path.to_path_buf()).or_default().clone()
         };
         entry.lock_owned().await
     }
@@ -70,33 +68,37 @@ impl LocalOps {
         let normalized = normalize_lexical(&joined);
         let canonical = match normalized.canonicalize() {
             Ok(p) => p,
-            Err(_) => {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Walk up to the nearest existing ancestor, then re-append
                 // the missing components (which contain no `..` after
                 // lexical normalization, so the result stays under the
                 // canonical ancestor).
                 let mut ancestor = normalized.as_path();
                 let mut missing: Vec<std::ffi::OsString> = Vec::new();
-                while !ancestor.exists() {
-                    match ancestor.file_name() {
-                        Some(name) => missing.push(name.to_os_string()),
-                        None => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::NotFound,
-                                "path has no existing ancestor",
-                            ));
+                loop {
+                    match std::fs::symlink_metadata(ancestor) {
+                        Ok(_) => {
+                            // Do not treat a dangling symlink as a missing
+                            // path component: writes would follow it later.
+                            let mut canonical = ancestor.canonicalize()?;
+                            for comp in missing.iter().rev() {
+                                canonical.push(comp);
+                            }
+                            break canonical;
                         }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
                     }
+                    let name = ancestor.file_name().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "path has no existing ancestor")
+                    })?;
+                    missing.push(name.to_os_string());
                     ancestor = ancestor.parent().ok_or_else(|| {
                         io::Error::new(io::ErrorKind::NotFound, "path has no parent")
                     })?;
                 }
-                let mut canonical = ancestor.canonicalize()?;
-                for comp in missing.iter().rev() {
-                    canonical.push(comp);
-                }
-                canonical
             }
+            Err(error) => return Err(error),
         };
         if !canonical.starts_with(&self.cwd) {
             return Err(io::Error::new(
@@ -114,8 +116,7 @@ impl Ops for LocalOps {
         path: &Path,
         offset: Option<usize>,
         limit: Option<usize>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<String>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<String>> + Send + '_>> {
         let resolved = self.resolve(path);
         Box::pin(async move {
             let path = resolved?;
@@ -168,8 +169,7 @@ impl Ops for LocalOps {
         &self,
         path: &Path,
         edits: &[(String, String)],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<String>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<String>> + Send + '_>> {
         let resolved = self.resolve(path);
         let edits: Vec<(String, String)> = edits.to_vec();
         Box::pin(async move {
@@ -193,10 +193,26 @@ impl Ops for LocalOps {
                     ));
                 }
             }
-            let mut updated = original.clone();
+            let mut replacements = Vec::with_capacity(edits.len());
             for (old, new) in &edits {
-                updated = updated.replacen(old.as_str(), new.as_str(), 1);
+                let start = original.find(old.as_str()).expect("validated unique match");
+                replacements.push((start, start + old.len(), new.as_str()));
             }
+            replacements.sort_by_key(|(start, _, _)| *start);
+            if replacements.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "edit ranges overlap in the original file",
+                ));
+            }
+            let mut updated = String::with_capacity(original.len());
+            let mut cursor = 0;
+            for (start, end, new) in replacements {
+                updated.push_str(&original[cursor..start]);
+                updated.push_str(new);
+                cursor = end;
+            }
+            updated.push_str(&original[cursor..]);
             tokio::fs::write(&path, &updated).await?;
             Ok(unified_diff(&path, &original, &updated))
         })
@@ -388,6 +404,64 @@ pub fn unified_diff(path: &Path, old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dangling_symlink_is_not_treated_as_missing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("created.txt");
+        std::os::unix::fs::symlink(&target, dir.path().join("link.txt")).unwrap();
+        let ops = LocalOps::new(dir.path().to_path_buf()).unwrap();
+
+        assert!(ops
+            .write_file(Path::new("link.txt"), "outside")
+            .await
+            .is_err());
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn edits_match_and_replace_ranges_in_the_original_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.txt");
+        tokio::fs::write(&path, "first\nsecond\n").await.unwrap();
+        let ops = LocalOps::new(dir.path().to_path_buf()).unwrap();
+
+        ops.edit_file(
+            Path::new("source.txt"),
+            &[
+                ("first".to_string(), "second".to_string()),
+                ("second".to_string(), "THIRD".to_string()),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            tokio::fs::read_to_string(path).await.unwrap(),
+            "second\nTHIRD\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_edit_ranges_fail_without_mutating_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.txt");
+        tokio::fs::write(&path, "abcdef").await.unwrap();
+        let ops = LocalOps::new(dir.path().to_path_buf()).unwrap();
+
+        assert!(ops
+            .edit_file(
+                Path::new("source.txt"),
+                &[
+                    ("abc".to_string(), "X".to_string()),
+                    ("cde".to_string(), "Y".to_string()),
+                ],
+            )
+            .await
+            .is_err());
+        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "abcdef");
+    }
 
     #[test]
     fn diff_shows_changed_lines_with_context() {

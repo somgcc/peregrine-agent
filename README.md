@@ -147,6 +147,21 @@ gVisor/microVM sandbox for hostile code. Bench and demo:
 `cargo run -p peregrine-sandbox --example bench --release`,
 `cargo run -p peregrine-sandbox --example demo --release`.
 
+For one-shot delegated work, add `--task-workspace`:
+
+```sh
+peregrine --sandbox kiri-style --task-workspace --print --provider mock "update the project"
+```
+
+This copies the input project into a fresh writable workspace before the agent
+starts. The sandbox mounts that copy, not the source project; the source remains
+unchanged. The workspace path is printed to stderr and retained after exit so
+the caller can inspect or adopt the result. The option requires a real sandbox
+backend and `--print` or `--json`; web mode also uses a copied workspace for
+the lifetime of that server. Symlinks are copied without following them, and
+special files cause workspace preparation to fail closed. Workspace preparation
+time is separate from sandbox startup and can dominate for large projects.
+
 ### Providers
 
 One `LlmClient` trait; providers are data (base URL + auth scheme + wire

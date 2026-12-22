@@ -28,11 +28,14 @@ use peregrine_tools::{LocalOps, MAX_FILE_BYTES};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
 
-use crate::child::{self, ChildSpec, CHILD_CONTROL_FD, CHILD_STATUS_FD, CHILD_STDERR_FD, CHILD_STDIN_FD, CHILD_STDOUT_FD};
+use crate::child::{
+    self, ChildSpec, CHILD_CONTROL_FD, CHILD_STATUS_FD, CHILD_STDERR_FD, CHILD_STDIN_FD,
+    CHILD_STDOUT_FD,
+};
 use crate::config::{SandboxBackend, SandboxConfig, SandboxInfo};
 use crate::linux::{self, CloneArgs};
 use crate::rootfs;
-use crate::run::{self, SpawnedChild};
+use crate::run::{self, RunDirCleanup, SpawnedChild};
 
 /// Timeout for a sandboxed file operation (read/write/edit).
 const FILE_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -102,8 +105,34 @@ pub struct SandboxOps {
 impl SandboxOps {
     pub fn new(config: SandboxConfig) -> io::Result<Self> {
         rootfs::check_host_binaries()?;
-        let local = LocalOps::new(config.cwd.clone())?;
         let mut config = config;
+        let source = LocalOps::new(config.cwd.clone())?;
+        let source_cwd = source.cwd().to_path_buf();
+        fs::create_dir_all(&config.state_dir)?;
+        config.state_dir = config.state_dir.canonicalize()?;
+        if config.task_workspace {
+            if config.state_dir.starts_with(&source_cwd) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "task workspace state_dir must be outside the source project",
+                ));
+            }
+            let id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
+            let workspace_root = config
+                .state_dir
+                .join("workspaces")
+                .join(format!("{}-{id}", std::process::id()));
+            let workspace = workspace_root.join("project");
+            fs::create_dir_all(&workspace_root)?;
+            if let Err(error) = rootfs::copy_workspace(&source_cwd, &workspace) {
+                let _ = fs::remove_dir_all(&workspace_root);
+                return Err(error);
+            }
+            config.cwd = workspace;
+        } else {
+            config.cwd = source_cwd;
+        }
+        let local = LocalOps::new(config.cwd.clone())?;
         config.cwd = local.cwd().to_path_buf();
         fs::create_dir_all(config.state_dir.join("runs"))?;
         let rootfs = rootfs::prepare_rootfs(&config.state_dir)?;
@@ -140,6 +169,12 @@ impl SandboxOps {
         }
     }
 
+    /// Path to the task's effective writable workspace. In isolated task
+    /// mode this is a fresh copy; otherwise it is the configured source cwd.
+    pub fn workspace_path(&self) -> &Path {
+        &self.inner.config.cwd
+    }
+
     /// Fill the warm pool to `config.pool_size`. Cheap (~one cold spawn
     /// per entry); call once before the agent starts.
     pub async fn warm_up(&self) {
@@ -173,12 +208,11 @@ impl SandboxOps {
         let (code, out, err) = run::collect_child(child, FILE_OP_TIMEOUT).await?;
         match code {
             Some(0) => Ok(out),
-            Some(c) => Err(io::Error::other(
-                format!("sandbox read failed (exit {c}): {}", String::from_utf8_lossy(&err)),
-            )),
-            None => Err(io::Error::other(
-                "sandbox read was killed",
-            )),
+            Some(c) => Err(io::Error::other(format!(
+                "sandbox read failed (exit {c}): {}",
+                String::from_utf8_lossy(&err)
+            ))),
+            None => Err(io::Error::other("sandbox read was killed")),
         }
     }
 
@@ -203,12 +237,11 @@ impl SandboxOps {
         let (code, _out, err) = run::collect_child(child, FILE_OP_TIMEOUT).await?;
         match code {
             Some(0) => Ok(()),
-            Some(c) => Err(io::Error::other(
-                format!("sandbox write failed (exit {c}): {}", String::from_utf8_lossy(&err)),
-            )),
-            None => Err(io::Error::other(
-                "sandbox write was killed",
-            )),
+            Some(c) => Err(io::Error::other(format!(
+                "sandbox write failed (exit {c}): {}",
+                String::from_utf8_lossy(&err)
+            ))),
+            None => Err(io::Error::other("sandbox write was killed")),
         }
     }
 }
@@ -231,8 +264,7 @@ impl Ops for SandboxOps {
         path: &Path,
         offset: Option<usize>,
         limit: Option<usize>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<String>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<String>> + Send + '_>> {
         let resolved = self.local.resolve(path);
         Box::pin(async move {
             let path = resolved?;
@@ -250,7 +282,10 @@ impl Ops for SandboxOps {
             let sandbox_path = self.sandbox_path(&path)?;
             let bytes = self.read_via_sandbox(&sandbox_path).await?;
             let text = String::from_utf8(bytes).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("file is not valid UTF-8: {e}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("file is not valid UTF-8: {e}"),
+                )
             })?;
             let lines: Vec<&str> = text.lines().collect();
             let start = offset.unwrap_or(0).min(lines.len());
@@ -279,7 +314,8 @@ impl Ops for SandboxOps {
             let path = resolved?;
             let _guard = self.locks.lock(&path).await;
             let sandbox_path = self.sandbox_path(&path)?;
-            self.write_via_sandbox(&sandbox_path, content.as_bytes()).await
+            self.write_via_sandbox(&sandbox_path, content.as_bytes())
+                .await
         })
     }
 
@@ -296,7 +332,10 @@ impl Ops for SandboxOps {
             let sandbox_path = self.sandbox_path(&path)?;
             let bytes = self.read_via_sandbox(&sandbox_path).await?;
             let original = String::from_utf8(bytes).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("file is not valid UTF-8: {e}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("file is not valid UTF-8: {e}"),
+                )
             })?;
             // Every edit is matched against the ORIGINAL file: each
             // old_text must occur exactly once there.
@@ -319,7 +358,8 @@ impl Ops for SandboxOps {
             for (old, new) in &edits {
                 updated = updated.replacen(old.as_str(), new.as_str(), 1);
             }
-            self.write_via_sandbox(&sandbox_path, updated.as_bytes()).await?;
+            self.write_via_sandbox(&sandbox_path, updated.as_bytes())
+                .await?;
             Ok(unified_diff(&path, &original, &updated))
         })
     }
@@ -354,7 +394,11 @@ impl Inner {
     /// Check out a sandbox for one bash tool call: a warm parked entry
     /// when one is live, else a cold spawn. Refills the pool in the
     /// background after a cold spawn.
-    async fn checkout(self: &Arc<Self>, cmd: &str, timeout: Option<Duration>) -> io::Result<SpawnedChild> {
+    async fn checkout(
+        self: &Arc<Self>,
+        cmd: &str,
+        timeout: Option<Duration>,
+    ) -> io::Result<SpawnedChild> {
         match self.config.backend {
             SandboxBackend::KiriStyle => {
                 let mut pool = self.pool.lock().await;
@@ -418,11 +462,19 @@ impl Inner {
     /// blocked on the control pipe). Returns the pool entry.
     async fn spawn_parked(&self) -> io::Result<ParkedEntry> {
         let run_dir = self.fresh_run_dir()?;
+        let cleanup = RunDirCleanup::new(Some(run_dir.clone()));
         let (upper, work, merged) = rootfs::prepare_run_dirs(&run_dir)?;
         let spec = self.build_spec(&upper, &work, &merged, "", true)?;
         let fork = self.clone3_fork(&spec, false, true)?;
-        let (proc_mounted, _status) = read_status(fork.status_r).await?;
+        let (proc_mounted, _status) = match read_status(fork.status_r).await {
+            Ok(status) => status,
+            Err(error) => {
+                run::kill_tree(fork.pid);
+                return Err(error);
+            }
+        };
         self.proc_mounted.store(proc_mounted, Ordering::Relaxed);
+        cleanup.keep();
         Ok(ParkedEntry {
             pid: fork.pid,
             control_w: fork.control_w.expect("parked spawn has a control pipe"),
@@ -441,6 +493,7 @@ impl Inner {
         timeout: Option<Duration>,
     ) -> io::Result<SpawnedChild> {
         let run_dir = self.fresh_run_dir()?;
+        let cleanup = RunDirCleanup::new(Some(run_dir.clone()));
         let (upper, work, merged) = rootfs::prepare_run_dirs(&run_dir)?;
         let cpu_seconds = timeout.map(|t| t.as_secs()).unwrap_or(0);
         let spec = self.build_spec(&upper, &work, &merged, cmd, false)?;
@@ -458,10 +511,15 @@ impl Inner {
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut f, &data).await;
             });
         }
-        let (proc_mounted, _status) = read_status(fork.status_r).await.inspect_err(|_e| {
-            run::kill_tree(fork.pid);
-        })?;
+        let (proc_mounted, _status) = match read_status(fork.status_r).await {
+            Ok(status) => status,
+            Err(error) => {
+                run::kill_tree(fork.pid);
+                return Err(error);
+            }
+        };
         self.proc_mounted.store(proc_mounted, Ordering::Relaxed);
+        cleanup.keep();
         Ok(SpawnedChild {
             pid: fork.pid,
             stdout: Some(Box::new(tokio::fs::File::from_std(fork.stdout_r))),
@@ -602,7 +660,11 @@ impl Inner {
             unsafe { libc::close(src) };
             Ok(())
         };
-        let stdin_src = if has_stdin { r_in.unwrap() } else { null_fd.unwrap() };
+        let stdin_src = if has_stdin {
+            r_in.unwrap()
+        } else {
+            null_fd.unwrap()
+        };
         if let Err(e) = (|| -> io::Result<()> {
             place(stdin_src, CHILD_STDIN_FD, &mut owned)?;
             place(w_out, CHILD_STDOUT_FD, &mut owned)?;
@@ -698,7 +760,12 @@ async fn read_status(status_r: fs::File) -> io::Result<(bool, Vec<u8>)> {
         }
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sandbox child did not report status"))??;
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "sandbox child did not report status",
+        )
+    })??;
     if n == 0 {
         return Err(io::Error::other(
             "sandbox child exited before reporting status",
@@ -706,15 +773,13 @@ async fn read_status(status_r: fs::File) -> io::Result<(bool, Vec<u8>)> {
     }
     match buf[0] {
         b'R' => Ok((n >= 2 && buf[1] == b'1', buf[..n].to_vec())),
-        b'E' => Err(io::Error::other(
-            format!(
-                "sandbox setup failed: {}",
-                String::from_utf8_lossy(&buf[1..n]).trim()
-            ),
-        )),
-        other => Err(io::Error::other(
-            format!("sandbox child sent an unknown status byte: {other}"),
-        )),
+        b'E' => Err(io::Error::other(format!(
+            "sandbox setup failed: {}",
+            String::from_utf8_lossy(&buf[1..n]).trim()
+        ))),
+        other => Err(io::Error::other(format!(
+            "sandbox child sent an unknown status byte: {other}"
+        ))),
     }
 }
 
