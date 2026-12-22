@@ -447,11 +447,15 @@ mod tests {
             Arc::new(LocalOps::new(dir.path().to_path_buf()).unwrap()),
         )
         .with_output_sink(sink);
+        // The bash tool runs `sh -c` on Unix and `cmd /C` on Windows,
+        // so the slow three-line command is spelled per shell.
+        #[cfg(not(windows))]
+        let command = "for i in 1 2 3; do echo line$i; sleep 0.3; done";
+        #[cfg(windows)]
+        let command =
+            "echo line1&ping -n 2 127.0.0.1 >nul&echo line2&ping -n 2 127.0.0.1 >nul&echo line3";
         let r = BashTool
-            .execute(
-                &ctx,
-                serde_json::json!({"command": "for i in 1 2 3; do echo line$i; sleep 0.3; done"}),
-            )
+            .execute(&ctx, serde_json::json!({"command": command}))
             .await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.contains("line1") && r.content.contains("line3"));

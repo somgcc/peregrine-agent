@@ -33,6 +33,49 @@ async fn run_collect(
     (out, err, code)
 }
 
+
+/// The kiri-style backend needs an unprivileged user namespace with
+/// capabilities. Ubuntu 24.04+ (incl. GitHub's ubuntu runners) sets
+/// `kernel.apparmor_restrict_unprivileged_userns=1`, which strips those
+/// capabilities from binaries without an AppArmor profile: child setup
+/// then fails at `setgroups` with EACCES and the backend fails closed
+/// (bwrap, which ships a profile, is the fallback there). Skip the
+/// kiri tests on such hosts instead of failing the whole suite; they
+/// still run as root and on unrestricted hosts.
+fn kiri_unavailable() -> bool {
+    let euid_is_root = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2).map(|euid| euid == "0"))
+        })
+        .unwrap_or(false);
+    if euid_is_root {
+        return false;
+    }
+    let restricted = std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    let clone_disabled = std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone")
+        .map(|v| v.trim() == "0")
+        .unwrap_or(false);
+    let no_namespaces = std::fs::read_to_string("/proc/sys/user/max_user_namespaces")
+        .map(|v| v.trim() == "0")
+        .unwrap_or(false);
+    restricted || clone_disabled || no_namespaces
+}
+
+macro_rules! skip_if_kiri_unavailable {
+    () => {
+        if kiri_unavailable() {
+            eprintln!("skipping: unprivileged user namespaces restricted on this host");
+            return;
+        }
+    };
+}
+
 fn kiri_ops(cwd: &Path) -> SandboxOps {
     SandboxOps::new(SandboxConfig::kiri_style(cwd.to_path_buf()))
         .expect("kiri-style SandboxOps builds on this machine")
@@ -45,6 +88,7 @@ fn bwrap_ops(cwd: &Path) -> SandboxOps {
 
 #[tokio::test]
 async fn kiri_style_runs_bash_and_streams() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     let (out, err, code) = run_collect(&ops, "echo hello; echo oops >&2", None).await;
@@ -55,6 +99,7 @@ async fn kiri_style_runs_bash_and_streams() {
 
 #[tokio::test]
 async fn kiri_style_sees_only_the_static_etc_passwd() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     let (out, _err, code) = run_collect(&ops, "cat /etc/passwd", None).await;
@@ -66,6 +111,7 @@ async fn kiri_style_sees_only_the_static_etc_passwd() {
 
 #[tokio::test]
 async fn kiri_style_cannot_see_the_host_root() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     let (out, _err, code) = run_collect(&ops, "ls /", None).await;
@@ -79,6 +125,7 @@ async fn kiri_style_cannot_see_the_host_root() {
 
 #[tokio::test]
 async fn kiri_style_cannot_write_to_usr_or_sys() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     let (_out, _err, code) = run_collect(&ops, "touch /usr/evil", None).await;
@@ -89,6 +136,7 @@ async fn kiri_style_cannot_write_to_usr_or_sys() {
 
 #[tokio::test]
 async fn kiri_style_seccomp_denies_mount() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     // The mountpoint must exist, or `mount` fails before the syscall.
@@ -109,6 +157,7 @@ async fn kiri_style_seccomp_denies_mount() {
 
 #[tokio::test]
 async fn kiri_style_hostname_is_peregrine() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     let (out, _err, code) = run_collect(&ops, "hostname", None).await;
@@ -118,6 +167,7 @@ async fn kiri_style_hostname_is_peregrine() {
 
 #[tokio::test]
 async fn kiri_style_network_is_off() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     if !ops.info().proc_mounted {
@@ -147,6 +197,7 @@ async fn kiri_style_network_is_off() {
 
 #[tokio::test]
 async fn kiri_style_limits_are_visible() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     if !ops.info().proc_mounted {
@@ -177,6 +228,7 @@ async fn kiri_style_limits_are_visible() {
 
 #[tokio::test]
 async fn kiri_style_timeout_kills_the_command() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     let start = Instant::now();
@@ -191,6 +243,7 @@ async fn kiri_style_timeout_kills_the_command() {
 
 #[tokio::test]
 async fn kiri_style_file_roundtrip_through_the_sandbox() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     ops.write_file(Path::new("a.txt"), "one\ntwo\nthree\n")
@@ -223,6 +276,7 @@ async fn kiri_style_file_roundtrip_through_the_sandbox() {
 
 #[tokio::test]
 async fn kiri_style_paths_outside_the_cwd_are_refused() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     assert!(ops
@@ -241,6 +295,7 @@ async fn kiri_style_paths_outside_the_cwd_are_refused() {
 
 #[tokio::test]
 async fn task_workspace_is_fresh_and_does_not_modify_source_project() {
+    skip_if_kiri_unavailable!();
     let source = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     std::fs::write(source.path().join("input.txt"), "original").unwrap();
@@ -271,6 +326,7 @@ async fn task_workspace_is_fresh_and_does_not_modify_source_project() {
 
 #[tokio::test]
 async fn kiri_style_warm_pool_serves_commands() {
+    skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();
     let ops = kiri_ops(dir.path());
     ops.warm_up().await;
