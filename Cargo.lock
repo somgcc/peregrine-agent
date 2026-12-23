@@ -551,7 +551,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "peregrine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "peregrine-core",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "peregrine-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "schemars",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "peregrine-llm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "futures",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "peregrine-sandbox"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "futures",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "peregrine-tools"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-stream",
  "futures",
@@ -625,7 +625,7 @@ dependencies = [
 
 [[package]]
 name = "peregrine-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "peregrine-core",

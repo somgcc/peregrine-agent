@@ -13,10 +13,13 @@ use std::time::Duration;
 
 use futures::Stream;
 use peregrine_core::{CmdChunk, Ops};
-use tokio::io::AsyncBufReadExt;
 use tokio::sync::Mutex;
 
-/// Maximum file size `LocalOps` will read or write in one call (1 MB).
+pub use crate::edit::unified_diff;
+use crate::edit::apply_edits;
+
+/// Maximum file size `LocalOps` will read, write, or produce by editing in
+/// one call (1 MB).
 pub const MAX_FILE_BYTES: u64 = 1_000_000;
 
 /// A mutex per canonical path, so mutations to the same file serialize
@@ -135,7 +138,7 @@ impl Ops for LocalOps {
             let lines: Vec<&str> = text.lines().collect();
             let start = offset.unwrap_or(0).min(lines.len());
             let end = match limit {
-                Some(n) => (start + n).min(lines.len()),
+                Some(n) => start.saturating_add(n).min(lines.len()),
                 None => lines.len(),
             };
             Ok(lines[start..end].join("\n"))
@@ -176,43 +179,7 @@ impl Ops for LocalOps {
             let path = resolved?;
             let _guard = self.locks.lock(&path).await;
             let original = tokio::fs::read_to_string(&path).await?;
-            // Every edit is matched against the ORIGINAL file: each
-            // old_text must occur exactly once there.
-            for (old, _) in &edits {
-                let count = original.matches(old.as_str()).count();
-                if count == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("old_text not found in file: {old:?}"),
-                    ));
-                }
-                if count > 1 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("old_text is not unique in file (occurs {count} times): {old:?}"),
-                    ));
-                }
-            }
-            let mut replacements = Vec::with_capacity(edits.len());
-            for (old, new) in &edits {
-                let start = original.find(old.as_str()).expect("validated unique match");
-                replacements.push((start, start + old.len(), new.as_str()));
-            }
-            replacements.sort_by_key(|(start, _, _)| *start);
-            if replacements.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "edit ranges overlap in the original file",
-                ));
-            }
-            let mut updated = String::with_capacity(original.len());
-            let mut cursor = 0;
-            for (start, end, new) in replacements {
-                updated.push_str(&original[cursor..start]);
-                updated.push_str(new);
-                cursor = end;
-            }
-            updated.push_str(&original[cursor..]);
+            let updated = apply_edits(&original, &edits)?;
             tokio::fs::write(&path, &updated).await?;
             Ok(unified_diff(&path, &original, &updated))
         })
@@ -235,6 +202,7 @@ impl Ops for LocalOps {
                 }
             };
             let pid = child.id();
+            let mut group_guard = ProcessGroupGuard { pid };
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<CmdChunk>(64);
@@ -255,6 +223,7 @@ impl Ops for LocalOps {
                         Err(_) => {
                             // Timeout: kill the whole process group.
                             kill_process_group(pid);
+                            group_guard.pid = None;
                             let _ = child.kill().await;
                             yield CmdChunk::Exit(None);
                             return;
@@ -267,7 +236,9 @@ impl Ops for LocalOps {
                     None => break,
                 }
             }
-            match child.wait().await {
+            let status = child.wait().await;
+            group_guard.pid = None;
+            match status {
                 Ok(status) => yield CmdChunk::Exit(status.code()),
                 Err(_) => yield CmdChunk::Exit(None),
             }
@@ -275,28 +246,76 @@ impl Ops for LocalOps {
     }
 }
 
-async fn pump_stream<R>(reader: R, is_stderr: bool, tx: tokio::sync::mpsc::Sender<CmdChunk>)
-where
+/// Kills the child's whole process group if the stream is dropped before
+/// completion (e.g. user Ctrl-C or the agent's outer tool timeout drops the
+/// stream). Disarmed on timeout or after the child is reaped so a reused
+/// process group id is never signalled later.
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        kill_process_group(self.pid);
+    }
+}
+
+pub async fn pump_stream<R>(
+    mut reader: R,
+    is_stderr: bool,
+    tx: tokio::sync::mpsc::Sender<CmdChunk>,
+) where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
-    let mut lines = tokio::io::BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let chunk = if is_stderr {
-            CmdChunk::Stderr(format!("{line}\n"))
-        } else {
-            CmdChunk::Stdout(format!("{line}\n"))
-        };
-        if tx.send(chunk).await.is_err() {
-            break;
+    let mut buf = [0u8; 8192];
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut reader, &mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                let mut start = 0usize;
+                while let Some(rel) = pending[start..].iter().position(|&b| b == b'\n') {
+                    let nl = start + rel;
+                    let mut end = nl;
+                    if end > start && pending[end - 1] == b'\r' {
+                        end -= 1;
+                    }
+                    let mut text = String::from_utf8_lossy(&pending[start..end]).into_owned();
+                    text.push('\n');
+                    let chunk = if is_stderr {
+                        CmdChunk::Stderr(text)
+                    } else {
+                        CmdChunk::Stdout(text)
+                    };
+                    if tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                    start = nl + 1;
+                }
+                if start > 0 {
+                    pending.drain(..start);
+                }
+            }
+            Err(_) => break,
         }
+    }
+    if !pending.is_empty() {
+        let mut text = String::from_utf8_lossy(&pending).into_owned();
+        text.push('\n');
+        let chunk = if is_stderr {
+            CmdChunk::Stderr(text)
+        } else {
+            CmdChunk::Stdout(text)
+        };
+        let _ = tx.send(chunk).await;
     }
 }
 
 #[cfg(unix)]
 fn spawn_shell(cmd: &str, cwd: &Path) -> io::Result<tokio::process::Child> {
-    // kill_on_drop: if the stream is dropped (e.g. the agent's tool
-    // timeout fires), the child dies with it instead of running on
-    // orphaned in the background.
+    // kill_on_drop kills the direct shell child; ProcessGroupGuard above
+    // kills the whole process group on stream drop.
     tokio::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
@@ -347,57 +366,6 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             }
             other => out.push(other.as_os_str()),
         }
-    }
-    out
-}
-
-/// A minimal unified diff: one hunk covering the change, with 3 lines of
-/// context. Enough for a model (or a human) to see what an edit did.
-pub fn unified_diff(path: &Path, old: &str, new: &str) -> String {
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
-    let mut prefix = 0;
-    while prefix < old_lines.len()
-        && prefix < new_lines.len()
-        && old_lines[prefix] == new_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < old_lines.len() - prefix
-        && suffix < new_lines.len() - prefix
-        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let old_start = prefix.saturating_sub(3);
-    let new_start = prefix.saturating_sub(3);
-    let old_end = (old_lines.len() - suffix + 3).min(old_lines.len());
-    let new_end = (new_lines.len() - suffix + 3).min(new_lines.len());
-    let old_count = old_end - old_start;
-    let new_count = new_end - new_start;
-
-    let mut out = String::new();
-    out.push_str(&format!("--- a/{}\n", path.display()));
-    out.push_str(&format!("+++ b/{}\n", path.display()));
-    out.push_str(&format!(
-        "@@ -{},{} +{},{} @@\n",
-        old_start + 1,
-        old_count,
-        new_start + 1,
-        new_count
-    ));
-    for line in &old_lines[old_start..prefix] {
-        out.push_str(&format!(" {line}\n"));
-    }
-    for line in &old_lines[prefix..old_lines.len() - suffix] {
-        out.push_str(&format!("-{line}\n"));
-    }
-    for line in &new_lines[prefix..new_lines.len() - suffix] {
-        out.push_str(&format!("+{line}\n"));
-    }
-    for line in &old_lines[old_lines.len() - suffix..old_end] {
-        out.push_str(&format!(" {line}\n"));
     }
     out
 }
@@ -479,9 +447,80 @@ mod tests {
     }
 
     #[test]
-    fn diff_of_identical_files_is_empty_hunk() {
+    fn diff_of_identical_files_is_empty() {
         let diff = unified_diff(Path::new("x.txt"), "a\nb\n", "a\nb\n");
-        assert!(diff.contains("@@ -1,2 +1,2 @@"));
-        assert!(!diff.contains("-a"));
+        assert!(diff.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_limit_usize_max_does_not_panic_or_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("a.txt"), "hello\nworld\n")
+            .await
+            .unwrap();
+        let ops = LocalOps::new(dir.path().to_path_buf()).unwrap();
+        let out = ops
+            .read_file(Path::new("a.txt"), Some(1), Some(usize::MAX))
+            .await
+            .unwrap();
+        assert_eq!(out, "world");
+    }
+
+    #[tokio::test]
+    async fn bash_output_with_invalid_utf8_keeps_following_lines() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ops = LocalOps::new(dir.path().to_path_buf()).unwrap();
+        let mut stream = ops.run_command("printf '\\377\\n'; echo AFTER_MARKER", None);
+        let mut all = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                CmdChunk::Stdout(s) | CmdChunk::Stderr(s) => all.push_str(&s),
+                CmdChunk::Exit(code) => assert_eq!(code, Some(0)),
+            }
+        }
+        assert!(all.contains('\u{fffd}'), "{all:?}");
+        assert!(all.contains("AFTER_MARKER"), "{all:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_bash_stream_kills_background_process_group() {
+        use futures::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ops = LocalOps::new(dir.path().to_path_buf()).unwrap();
+        let mut stream = ops.run_command(
+            "sleep 30 & bg=$!; echo BG_PID=$bg; sleep 30",
+            Some(Duration::from_secs(60)),
+        );
+        let mut bg_pid: Option<i32> = None;
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap()
+        {
+            if let CmdChunk::Stdout(text) = chunk {
+                if let Some(rest) = text.strip_prefix("BG_PID=") {
+                    bg_pid = rest.trim().parse().ok();
+                    break;
+                }
+            }
+        }
+        let bg_pid = bg_pid.expect("shell printed background pid");
+        drop(stream);
+        let _ = ops;
+
+        let mut exited = false;
+        for _ in 0..40 {
+            let r = unsafe { libc::kill(bg_pid, 0) };
+            if r != 0 {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !exited {
+            unsafe { libc::kill(bg_pid, libc::SIGKILL) };
+        }
+        assert!(exited, "background child {bg_pid} survived stream drop");
     }
 }
