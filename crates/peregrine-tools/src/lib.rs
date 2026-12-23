@@ -4,8 +4,10 @@
 //! Tools depend on `Ops`, never on the filesystem or process spawning
 //! directly — `SandboxOps` plugs into the same trait in phase 2.
 
+pub mod edit;
 pub mod local_ops;
 pub mod tools;
 
+pub use edit::apply_edits;
 pub use local_ops::{LocalOps, MAX_FILE_BYTES};
 pub use tools::{BashTool, EditTool, ReadTool, WriteTool, builtin_tools, register_builtin};

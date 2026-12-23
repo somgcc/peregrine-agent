@@ -35,6 +35,10 @@ pub struct Budgets {
     /// Bounds the whole turn — model stream AND tool execution — not
     /// just the stream.
     pub turn_timeout: Duration,
+    /// Maximum time to wait between provider stream events before failing
+    /// the stream as an error (default 120 s). Bounds silent network stalls
+    /// without waiting for the full `turn_timeout`. Zero disables it.
+    pub stream_idle_timeout: Duration,
     /// Maximum wall-clock time for a single tool call. A call that
     /// exceeds it returns a timeout error instead of hanging the turn.
     pub tool_timeout: Duration,
@@ -46,6 +50,7 @@ impl Default for Budgets {
             max_turns: 50,
             max_tool_calls_per_session: 100,
             turn_timeout: Duration::from_secs(600),
+            stream_idle_timeout: Duration::from_secs(120),
             tool_timeout: Duration::from_secs(120),
         }
     }
