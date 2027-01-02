@@ -35,7 +35,9 @@ pub enum RunStatus {
     Aborted,
 }
 
-/// The outcome of one `run()`.
+/// The outcome of one `run()`. `usage`, `turns`, and `tool_calls` count only
+/// this run (budgets also reset per run), while `Agent::usage()` accumulates
+/// token usage across the whole session.
 #[derive(Debug, Clone)]
 pub struct AgentOutcome {
     pub status: RunStatus,
@@ -268,8 +270,8 @@ pub struct Agent {
     control: Arc<AgentControl>,
     follow_up_queue: VecDeque<Message>,
     running: Arc<AtomicBool>,
+    /// Cumulative token usage across all runs on this `Agent`.
     usage: Usage,
-    turns: usize,
     tool_calls_made: AtomicUsize,
     dropped_events: Arc<AtomicUsize>,
     /// The event reader timed out once; do not wait for it again.
@@ -308,7 +310,6 @@ impl Agent {
             follow_up_queue: VecDeque::new(),
             running: Arc::new(AtomicBool::new(false)),
             usage: Usage::default(),
-            turns: 0,
             tool_calls_made: AtomicUsize::new(0),
             dropped_events: Arc::new(AtomicUsize::new(0)),
             reader_stalled: AtomicBool::new(false),
@@ -361,6 +362,7 @@ impl Agent {
         self.control.is_cancelled()
     }
 
+    /// Cumulative token usage across all runs on this `Agent`.
     pub fn usage(&self) -> Usage {
         self.usage
     }
@@ -465,6 +467,10 @@ impl Agent {
     }
 
     async fn run_loop(&mut self) -> AgentOutcome {
+        self.guardrails.reset_for_run();
+        let tool_calls_baseline = self.tool_calls_made.load(Ordering::SeqCst);
+        let mut run_usage = Usage::default();
+        let mut turns = 0usize;
         self.emit(AgentEvent::AgentStart {
             model: self.model.clone(),
         })
@@ -472,7 +478,6 @@ impl Agent {
         let mut status = RunStatus::Completed;
         let mut pending: Vec<Message> = self.drain_steer();
         let mut need_turn = true;
-        let turns_before = self.turns;
 
         'outer: loop {
             while need_turn {
@@ -492,14 +497,11 @@ impl Agent {
                     break 'outer;
                 }
 
-                self.turns += 1;
-                let turn = self.turns;
+                turns += 1;
+                let turn = turns;
                 if self
                     .guardrails
-                    .evaluate(GuardrailAction::TurnStart {
-                        // The budget is per run, not per session.
-                        turn: turn - turns_before,
-                    })
+                    .evaluate(GuardrailAction::TurnStart { turn })
                     == Verdict::Deny
                 {
                     status = RunStatus::MaxTurnsExceeded;
@@ -538,6 +540,7 @@ impl Agent {
                         }
                     };
                 let usage = acc.usage;
+                run_usage.add(usage);
                 self.usage.add(usage);
 
                 match acc.stop_reason {
@@ -632,14 +635,14 @@ impl Agent {
 
         self.emit(AgentEvent::AgentEnd {
             status: status.clone(),
-            usage: self.usage,
+            usage: run_usage,
         })
 .await;
         AgentOutcome {
             status,
-            usage: self.usage,
-            turns: self.turns,
-            tool_calls: self.tool_calls_made.load(Ordering::SeqCst),
+            usage: run_usage,
+            turns,
+            tool_calls: self.tool_calls_made.load(Ordering::SeqCst) - tool_calls_baseline,
             dropped_events: self.dropped_events.load(Ordering::Relaxed),
         }
     }
@@ -1674,5 +1677,104 @@ mod tests {
             agent.messages().last().unwrap().text().unwrap(),
             "okokokokok"
         );
+    }
+
+    #[tokio::test]
+    async fn turn_numbering_and_outcome_stats_reset_per_prompt() {
+        let budgets = crate::guardrails::Budgets {
+            max_turns: 2,
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(FakeBash {
+            output: "ok".to_string(),
+        }));
+        let ctx = ToolCtx::new("/tmp".into(), Arc::new(FakeOps));
+        let client = Arc::new(ScriptedClient::new(vec![
+            tool_call_script(),
+            text_script("first answer"),
+            tool_call_script(),
+            text_script("second answer"),
+        ]));
+        let mut agent = Agent::new(
+            client,
+            Arc::new(tools),
+            ctx,
+            "mock-1".to_string(),
+            vec![],
+            Guardrails::new(budgets, false),
+            Hooks::default(),
+            Some(tx),
+        );
+
+        for expected_text in ["first answer", "second answer"] {
+            let outcome = agent.prompt("go".to_string()).await.unwrap();
+            assert_eq!(outcome.status, RunStatus::Completed);
+            assert_eq!(outcome.turns, 2);
+            assert_eq!(outcome.tool_calls, 1);
+            assert_eq!(outcome.usage.input_tokens, 5);
+            assert_eq!(
+                agent.messages().last().unwrap().text().as_deref(),
+                Some(expected_text)
+            );
+        }
+        assert_eq!(agent.usage().input_tokens, 10);
+
+        let mut turns_started = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::TurnStart { turn } = event {
+                turns_started.push(turn);
+            }
+        }
+        assert_eq!(turns_started, vec![1, 2, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn tool_call_budget_and_loop_window_reset_per_prompt() {
+        let budgets = crate::guardrails::Budgets {
+            max_turns: 10,
+            max_tool_calls_per_session: 2,
+            ..Default::default()
+        };
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(FakeBash {
+            output: "ok".to_string(),
+        }));
+        let ctx = ToolCtx::new("/tmp".into(), Arc::new(FakeOps));
+        let client = Arc::new(ScriptedClient::new(vec![
+            tool_call_script(),
+            tool_call_script(),
+            text_script("first done"),
+            tool_call_script(),
+            tool_call_script(),
+            text_script("second done"),
+        ]));
+        let mut agent = Agent::new(
+            client,
+            Arc::new(tools),
+            ctx,
+            "mock-1".to_string(),
+            vec![],
+            Guardrails::new(budgets, false),
+            Hooks::default(),
+            None,
+        );
+
+        for _ in 0..2 {
+            let outcome = agent.prompt("ls".to_string()).await.unwrap();
+            assert_eq!(outcome.status, RunStatus::Completed);
+            assert_eq!(outcome.tool_calls, 2);
+            let errors = agent
+                .messages()
+                .iter()
+                .filter_map(|m| match m {
+                    Message::ToolResult { result, .. } => Some(result.is_error),
+                    _ => None,
+                })
+                .filter(|is_error| *is_error)
+                .count();
+            assert_eq!(errors, 0, "tool calls must not be denied or loop-blocked");
+        }
     }
 }

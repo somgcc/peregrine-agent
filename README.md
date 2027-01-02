@@ -115,7 +115,7 @@ Key properties, all tested:
   results. Per-file mutation mutex serializes same-file edits while
   different files mutate in parallel.
 - **Guardrails outside the agent.** Monotonic verdict lattice
-  `allow < ask < deny`; budgets fail closed (`max_turns`, `max_tool_calls_per_session`
+  `allow < ask < deny`; budgets fail closed and reset per run (`max_turns`, `max_tool_calls_per_session`
   default 100, turn timeout default 600 s, stream idle timeout default 120 s
   between provider events, loop detection: identical
   tool+args ≥ 3 in a window of 10, with nothing new tried in between → deny). `ask` in non-interactive mode is

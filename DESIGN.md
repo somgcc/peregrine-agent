@@ -159,7 +159,8 @@ the cwd bind-mounted at `/work` (see "Phase 2: sandbox extension" below).
 
 Pure evaluator, monotonic verdict lattice `allow < ask < deny` — a rule can only
 tighten, never loosen. Every phase must have a concrete enforcement hook.
-Budgets (fail closed): `max_turns`, `max_tool_calls_per_session`
+Budgets (fail closed, counters and loop-detection window reset per run):
+`max_turns`, `max_tool_calls_per_session`
 (default 100), turn timeout (default 600 s), stream idle timeout between
 provider events (default 120 s; `0` disables), loop detection (identical
 tool+args ≥ 3 in a window of 10 with nothing new tried in between → deny),
