@@ -148,8 +148,8 @@ pub struct EditTool;
 pub struct EditArgs {
     /// Path to edit, relative to the working directory.
     pub path: String,
-    /// Edits to apply. Every `old_text` is matched against the original
-    /// file and must occur exactly once.
+    /// Edits to apply. Every non-empty `old_text` is matched against the
+    /// original file and must occur exactly once, with non-overlapping ranges.
     pub edits: Vec<Edit>,
 }
 
@@ -165,7 +165,7 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit a file by replacing exact text. Each old_text must occur exactly once in the original file. Returns a unified diff of the change."
+        "Edit a file by replacing exact text. Each old_text must be non-empty, occur exactly once in the original file, and not overlap other edits. Returns a compact unified diff of the change."
     }
 
     fn parameters(&self) -> Schema {
@@ -279,7 +279,18 @@ impl Tool for BashTool {
             match code {
                 Some(0) => ToolResult::ok(content),
                 Some(code) => ToolResult::error(format!("{content}\n[exit code {code}]")),
-                None => ToolResult::error(format!("{content}\n[command killed or did not exit]")),
+                None => {
+                    if matches!(exit_code, Some(None)) {
+                        ToolResult::error(format!(
+                            "{content}\n[bash command timed out after {}s; process group killed]",
+                            timeout.as_secs()
+                        ))
+                    } else {
+                        ToolResult::error(format!(
+                            "{content}\n[command did not exit or did not report an exit code]"
+                        ))
+                    }
+                }
             }
         })
     }
@@ -530,5 +541,24 @@ mod tests {
             .await;
         assert!(r.content.contains("ALPHA"));
         assert!(r.content.contains("BETA"));
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_message_names_timeout_and_seconds() {
+        let dir = tempdir();
+        let ctx = ctx_in(dir.path());
+        let r = BashTool
+            .execute(
+                &ctx,
+                serde_json::json!({"command": "sleep 10", "timeout": 1}),
+            )
+            .await;
+        assert!(r.is_error);
+        assert!(
+            r.content.contains("timed out after 1s"),
+            "timeout result must tell the model it timed out: {}",
+            r.content
+        );
+        assert!(!r.content.contains("command killed"), "{}", r.content);
     }
 }

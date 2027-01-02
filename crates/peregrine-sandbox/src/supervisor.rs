@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use peregrine_core::{CmdChunk, Ops};
-use peregrine_tools::local_ops::unified_diff;
+use peregrine_tools::edit::{apply_edits, unified_diff};
 use peregrine_tools::{LocalOps, MAX_FILE_BYTES};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
@@ -290,7 +290,7 @@ impl Ops for SandboxOps {
             let lines: Vec<&str> = text.lines().collect();
             let start = offset.unwrap_or(0).min(lines.len());
             let end = match limit {
-                Some(n) => (start + n).min(lines.len()),
+                Some(n) => start.saturating_add(n).min(lines.len()),
                 None => lines.len(),
             };
             Ok(lines[start..end].join("\n"))
@@ -331,33 +331,22 @@ impl Ops for SandboxOps {
             let _guard = self.locks.lock(&path).await;
             let sandbox_path = self.sandbox_path(&path)?;
             let bytes = self.read_via_sandbox(&sandbox_path).await?;
+            if bytes.len() as u64 > MAX_FILE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::FileTooLarge,
+                    format!(
+                        "file exceeds the {} byte cap",
+                        MAX_FILE_BYTES
+                    ),
+                ));
+            }
             let original = String::from_utf8(bytes).map_err(|e| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("file is not valid UTF-8: {e}"),
                 )
             })?;
-            // Every edit is matched against the ORIGINAL file: each
-            // old_text must occur exactly once there.
-            for (old, _) in &edits {
-                let count = original.matches(old.as_str()).count();
-                if count == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("old_text not found in file: {old:?}"),
-                    ));
-                }
-                if count > 1 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("old_text is not unique in file (occurs {count} times): {old:?}"),
-                    ));
-                }
-            }
-            let mut updated = original.clone();
-            for (old, new) in &edits {
-                updated = updated.replacen(old.as_str(), new.as_str(), 1);
-            }
+            let updated = apply_edits(&original, &edits)?;
             self.write_via_sandbox(&sandbox_path, updated.as_bytes())
                 .await?;
             Ok(unified_diff(&path, &original, &updated))

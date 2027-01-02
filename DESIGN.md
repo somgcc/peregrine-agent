@@ -137,8 +137,10 @@ emit agent_end
 
 `read {path, offset?, limit?}` (streams in chunks, line/byte caps),
 `write {path, content}` (creates parent dirs, whole-file overwrite),
-`edit {path, edits: [{old_text, new_text}]}` (all edits matched against the
-original file; `old_text` must be unique; returns a unified diff),
+`edit {path, edits: [{old_text, new_text}]}` (shared `apply_edits` across
+`LocalOps`/`SandboxOps`: non-empty `old_text` matched against the original
+file, unique and non-overlapping; 1 MB cap on input and result; returns a
+compact multi-hunk unified diff),
 `bash {command, timeout?}` (stdout+stderr merged, streamed, truncated with full
 output spilled to a temp file; timeout/abort kills the process tree).
 Tools are definition-first: the registry holds definitions (schema + prompt
@@ -155,8 +157,9 @@ the cwd bind-mounted at `/work` (see "Phase 2: sandbox extension" below).
 
 Pure evaluator, monotonic verdict lattice `allow < ask < deny` — a rule can only
 tighten, never loosen. Every phase must have a concrete enforcement hook.
-v0.1 budgets (fail closed): `max_turns`, `max_tool_calls_per_session`
-(default 100), turn timeout (default 600 s), loop detection (identical
+Budgets (fail closed): `max_turns`, `max_tool_calls_per_session`
+(default 100), turn timeout (default 600 s), stream idle timeout between
+provider events (default 120 s; `0` disables), loop detection (identical
 tool+args cycle ≥ 3 in a window of 10 → deny), cost/token budget hooks
 (unpriced model is never priced at $0 — unknown cost asks, never passes).
 `ask` in non-interactive mode is a deny. Permission policy hook

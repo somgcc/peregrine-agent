@@ -275,6 +275,54 @@ async fn kiri_style_file_roundtrip_through_the_sandbox() {
 }
 
 #[tokio::test]
+async fn kiri_style_edit_uses_original_ranges_and_lossy_bash_output() {
+    skip_if_kiri_unavailable!();
+    let dir = tempfile::tempdir().unwrap();
+    let ops = kiri_ops(dir.path());
+    ops.write_file(Path::new("edit.txt"), "foo bar\n")
+        .await
+        .unwrap();
+
+    ops.edit_file(
+        Path::new("edit.txt"),
+        &[
+            ("foo".to_string(), "bar".to_string()),
+            ("bar".to_string(), "baz".to_string()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("edit.txt")).unwrap(),
+        "bar baz\n"
+    );
+
+    let overlap = ops
+        .edit_file(
+            Path::new("edit.txt"),
+            &[
+                ("bar".to_string(), "B".to_string()),
+                ("bar baz".to_string(), "C".to_string()),
+            ],
+        )
+        .await;
+    assert!(overlap.is_err());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("edit.txt")).unwrap(),
+        "bar baz\n"
+    );
+
+    let (out, _err, code) = run_collect(
+        &ops,
+        "printf '\\377\\n'; echo AFTER_SANDBOX_MARKER",
+        Some(Duration::from_secs(10)),
+    )
+    .await;
+    assert_eq!(code, Some(0));
+    assert!(out.contains("AFTER_SANDBOX_MARKER"), "{out:?}");
+}
+
+#[tokio::test]
 async fn kiri_style_paths_outside_the_cwd_are_refused() {
     skip_if_kiri_unavailable!();
     let dir = tempfile::tempdir().unwrap();

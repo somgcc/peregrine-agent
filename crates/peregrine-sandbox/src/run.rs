@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use futures::Stream;
 use peregrine_core::CmdChunk;
+use peregrine_tools::local_ops::pump_stream;
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
 /// Kill a process and its whole process group (the child calls
@@ -160,23 +161,6 @@ pub fn wait_tokio_child(mut child: tokio::process::Child) -> oneshot::Receiver<O
         let _ = tx.send(code);
     });
     rx
-}
-
-async fn pump_stream<R>(reader: R, is_stderr: bool, tx: tokio::sync::mpsc::Sender<CmdChunk>)
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    let mut lines = tokio::io::BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let chunk = if is_stderr {
-            CmdChunk::Stderr(format!("{line}\n"))
-        } else {
-            CmdChunk::Stdout(format!("{line}\n"))
-        };
-        if tx.send(chunk).await.is_err() {
-            break;
-        }
-    }
 }
 
 /// Stream a spawned child like `LocalOps` does: line pumps into a channel,

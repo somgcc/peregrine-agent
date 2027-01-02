@@ -108,7 +108,8 @@ Key properties, all tested:
   different files mutate in parallel.
 - **Guardrails outside the agent.** Monotonic verdict lattice
   `allow < ask < deny`; budgets fail closed (`max_turns`, `max_tool_calls_per_session`
-  default 100, turn timeout default 600 s, loop detection: identical
+  default 100, turn timeout default 600 s, stream idle timeout default 120 s
+  between provider events, loop detection: identical
   tool+args ≥ 3 in a window of 10 → deny). `ask` in non-interactive mode is
   a deny. The `before_tool_call` hook is the only permission gate, and it
   exists from day one — there is no "trust the terminal user" default for
@@ -128,7 +129,7 @@ Key properties, all tested:
 |---|---|---|
 | `read` | `{path, offset?, limit?}` | Line-based offset/limit, 1 MB cap |
 | `write` | `{path, content}` | Creates parent dirs, whole-file overwrite |
-| `edit` | `{path, edits: [{old_text, new_text}]}` | All edits matched against the original file; `old_text` must be unique; returns a unified diff |
+| `edit` | `{path, edits: [{old_text, new_text}]}` | Non-empty `old_text` matched against the original file; must be unique and non-overlapping; shared logic across `LocalOps`/`SandboxOps`; returns a compact multi-hunk unified diff; 1 MB cap enforced on input and result |
 | `bash` | `{command, timeout?}` | stdout+stderr merged, streamed; timeout kills the process group; output over 100 KB spills to a temp file |
 
 Tools are definition-first: one struct derives `serde` + `schemars`, so the

@@ -595,6 +595,9 @@ impl Agent {
     async fn collect_stream(&self, req: &LlmRequest) -> StreamAccumulator {
         let mut stream = self.client.stream(req.clone());
         let mut acc = StreamAccumulator::new();
+        let idle_timeout = self.guardrails.budgets.stream_idle_timeout;
+        let idle_sleep = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle_sleep);
         loop {
             let event = tokio::select! {
                 biased;
@@ -602,6 +605,15 @@ impl Agent {
                     let _ = acc.feed(LlmEvent::Done {
                         usage: acc.usage,
                         stop_reason: StopReason::Aborted,
+                    });
+                    break;
+                }
+                _ = &mut idle_sleep, if !idle_timeout.is_zero() => {
+                    let _ = acc.feed(LlmEvent::Error {
+                        message: format!(
+                            "provider stream idle timeout after {:?} (no stream events received)",
+                            idle_timeout
+                        ),
                     });
                     break;
                 }
@@ -615,6 +627,11 @@ impl Agent {
                 }
                 break;
             };
+            if !idle_timeout.is_zero() {
+                idle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + idle_timeout);
+            }
             match &event {
                 LlmEvent::TextDelta { text } => self.emit(AgentEvent::MessageUpdate {
                     text_delta: text.clone(),
@@ -1464,5 +1481,96 @@ mod tests {
         let result = result.unwrap();
         assert!(result.is_error);
         assert!(result.content.contains("aborted"), "{}", result.content);
+    }
+
+    struct IdleThenStallClient;
+
+    impl LlmClient for IdleThenStallClient {
+        fn stream(
+            &self,
+            _req: LlmRequest,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = LlmEvent> + Send + '_>> {
+            Box::pin(
+                futures::stream::once(futures::future::ready(LlmEvent::TextDelta {
+                    text: "partial".to_string(),
+                }))
+                .chain(futures::stream::pending()),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_stalled_stream_fails_with_idle_timeout_instead_of_hanging() {
+        let mut agent = test_agent_full(
+            Arc::new(IdleThenStallClient),
+            crate::guardrails::Budgets {
+                stream_idle_timeout: Duration::from_millis(60),
+                turn_timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
+        );
+        let start = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            agent.prompt("stall please".to_string()),
+        )
+        .await
+        .expect("stalled stream must fail via idle timeout, not hang")
+        .unwrap();
+        assert!(
+            matches!(outcome.status, RunStatus::Error(ref msg) if msg.contains("idle timeout")),
+            "expected idle timeout error, got {:?}",
+            outcome.status
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    struct PeriodicChunksClient;
+
+    impl LlmClient for PeriodicChunksClient {
+        fn stream(
+            &self,
+            _req: LlmRequest,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = LlmEvent> + Send + '_>> {
+            Box::pin(futures::stream::unfold(0u32, |state| async move {
+                match state {
+                    0..=4 => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        Some((
+                            LlmEvent::TextDelta {
+                                text: "ok".to_string(),
+                            },
+                            state + 1,
+                        ))
+                    }
+                    5 => Some((
+                        LlmEvent::Done {
+                            usage: Usage::default(),
+                            stop_reason: StopReason::Stop,
+                        },
+                        6,
+                    )),
+                    _ => None,
+                }
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn active_stream_resets_idle_timer_between_chunks() {
+        let mut agent = test_agent_full(
+            Arc::new(PeriodicChunksClient),
+            crate::guardrails::Budgets {
+                stream_idle_timeout: Duration::from_millis(150),
+                turn_timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        );
+        let outcome = agent.prompt("steady chunks".to_string()).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(
+            agent.messages().last().unwrap().text().unwrap(),
+            "okokokokok"
+        );
     }
 }
