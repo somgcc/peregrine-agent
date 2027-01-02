@@ -29,7 +29,8 @@ impl Verdict {
 pub struct Budgets {
     /// Maximum assistant turns per run.
     pub max_turns: usize,
-    /// Maximum tool calls per session (Orca default: 100).
+    /// Maximum tool calls per run (Orca default: 100). The field name is
+    /// kept for API compatibility; counters reset at the start of each run.
     pub max_tool_calls_per_session: usize,
     /// Maximum wall-clock time for one turn (Orca default: 600 s).
     /// Bounds the whole turn — model stream AND tool execution — not
@@ -65,9 +66,9 @@ pub enum GuardrailAction<'a> {
     ToolCall { name: &'a str, args: &'a serde_json::Value },
 }
 
-/// Mutable state the evaluator carries across a run. Stateful budgets are
-/// persisted through the session log; a run that loses its counters refuses
-/// rather than proceeding (fail closed).
+/// Mutable state the evaluator carries across one run. Counters and the
+/// loop-detection window are in-memory only and reset at the start of every
+/// run; budgets bound a single run, not a whole multi-prompt session.
 #[derive(Debug)]
 pub struct Guardrails {
     pub budgets: Budgets,
@@ -102,6 +103,15 @@ impl Guardrails {
             tool_calls_used: 0,
             recent_calls: VecDeque::new(),
         }
+    }
+
+    /// Reset per-run budget counters and the loop-detection window. Called
+    /// by `Agent` at the start of each run; configured budgets and ask rules
+    /// are kept.
+    pub fn reset_for_run(&mut self) {
+        self.turns_used = 0;
+        self.tool_calls_used = 0;
+        self.recent_calls.clear();
     }
 
     /// Evaluate one action. Pure apart from the counters it advances:
@@ -349,5 +359,37 @@ mod tests {
         assert_eq!(g.resolve_ask(Verdict::Ask), Verdict::Deny);
         let g = Guardrails::new(Budgets::default(), true);
         assert_eq!(g.resolve_ask(Verdict::Ask), Verdict::Ask);
+    }
+
+    #[test]
+    fn reset_for_run_clears_counters_and_loop_window() {
+        let mut g = Guardrails::new(Budgets::default(), false);
+        let args = json!({"command": "ls"});
+        for _ in 0..2 {
+            assert_eq!(
+                g.evaluate(GuardrailAction::ToolCall {
+                    name: "bash",
+                    args: &args
+                }),
+                Verdict::Allow
+            );
+        }
+        assert_eq!(
+            g.evaluate(GuardrailAction::TurnStart { turn: 2 }),
+            Verdict::Allow
+        );
+        assert_eq!(g.tool_calls_used(), 2);
+        assert_eq!(g.turns_used(), 2);
+
+        g.reset_for_run();
+        assert_eq!(g.tool_calls_used(), 0);
+        assert_eq!(g.turns_used(), 0);
+        assert_eq!(
+            g.evaluate(GuardrailAction::ToolCall {
+                name: "bash",
+                args: &args
+            }),
+            Verdict::Allow
+        );
     }
 }
