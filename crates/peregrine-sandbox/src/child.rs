@@ -9,19 +9,13 @@
 //! on success the child writes `R` + `1`/`0` (proc mounted or not) and
 //! either execs or parks.
 //!
-//! File descriptors the parent pre-positions (via `dup3`) before `clone3`:
-//!   100 = stdin   101 = stdout   102 = stderr   103 = status (write)
-//!   104 = control (read, parked children only)
+//! The parent passes the descriptor numbers of the child's pipe ends:
+//! stdin, stdout, stderr, status (write), control (read, parked children
+//! only, else -1).
 
 use crate::linux;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_ulong, c_void};
-
-pub const CHILD_STDIN_FD: c_int = 100;
-pub const CHILD_STDOUT_FD: c_int = 101;
-pub const CHILD_STDERR_FD: c_int = 102;
-pub const CHILD_STATUS_FD: c_int = 103;
-pub const CHILD_CONTROL_FD: c_int = 104;
 
 /// Fixed-size, plain-data spec passed from the supervisor to the child.
 /// All strings are NUL-terminated byte arrays; the child reads them as
@@ -43,7 +37,7 @@ pub struct ChildSpec {
     pub gid_map: [u8; 64],
     /// 1 = create a user namespace (unprivileged operation).
     pub use_userns: u8,
-    /// 1 = park after setup and wait for a command on fd 104.
+    /// 1 = park after setup and wait for a command on the control pipe.
     pub parked: u8,
     pub memory_bytes: u64,
     pub pids_max: u64,
@@ -193,7 +187,7 @@ unsafe fn join_path(dir: *const u8, name: &str) -> [u8; 1024] {
 /// The child entry point. Runs in the `clone3` child; never returns.
 /// # Safety
 /// `spec` must point to a valid `ChildSpec` in the child's copy-on-write address space. Call only in a `clone3` child; never returns.
-pub unsafe fn child_main(spec: *const ChildSpec) -> ! {
+pub unsafe fn child_main(spec: *const ChildSpec, fds: [c_int; 5]) -> ! {
     let s = &*spec;
     let merged = s.run_merged.as_ptr();
 
@@ -202,14 +196,20 @@ pub unsafe fn child_main(spec: *const ChildSpec) -> ! {
     // Own process group, so the supervisor can kill the whole tree.
     libc::setpgid(0, 0);
 
-    // --- stdio: move the pre-positioned fds to 0/1/2/3/4, drop the rest.
-    libc::dup2(CHILD_STDIN_FD, 0);
-    libc::dup2(CHILD_STDOUT_FD, 1);
-    libc::dup2(CHILD_STDERR_FD, 2);
+    // --- stdio: move the pipe ends to 0/1/2/3/4, drop the rest. Lift each
+    // source above 4 first, so no target overwrites one still needed.
+    let lift = |fd: c_int| match fd {
+        0..=4 => libc::fcntl(fd, libc::F_DUPFD, 5),
+        _ => fd,
+    };
+    let [stdin, stdout, stderr, status, control] = fds.map(lift);
+    libc::dup2(stdin, 0);
+    libc::dup2(stdout, 1);
+    libc::dup2(stderr, 2);
     if s.parked == 1 {
-        libc::dup2(CHILD_CONTROL_FD, 3);
+        libc::dup2(control, 3);
     }
-    libc::dup2(CHILD_STATUS_FD, 4);
+    libc::dup2(status, 4);
     linux::close_fds_from(5);
 
     // --- user namespace mapping (unprivileged operation only).

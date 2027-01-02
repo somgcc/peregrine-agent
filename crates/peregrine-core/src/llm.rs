@@ -32,12 +32,16 @@ pub struct Usage {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    /// The part of `input_tokens` served from the provider's prompt cache.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
 }
 
 impl Usage {
     pub fn add(&mut self, other: Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
     }
 }
 
@@ -55,6 +59,13 @@ pub enum LlmEvent {
     Done {
         usage: Usage,
         stop_reason: StopReason,
+    },
+    /// The request failed in a way worth retrying; the provider client sends
+    /// it again after `delay_ms`. Nothing has been streamed yet.
+    Retry {
+        attempt: u32,
+        delay_ms: u64,
+        reason: String,
     },
     /// A provider-side failure, encoded as a value. The stream ends after this.
     Error { message: String },
@@ -142,6 +153,7 @@ impl StreamAccumulator {
                     });
                 }
             }
+            LlmEvent::Retry { .. } => {}
             LlmEvent::Done {
                 usage,
                 stop_reason,
@@ -215,6 +227,7 @@ mod tests {
             usage: Usage {
                 input_tokens: 10,
                 output_tokens: 5,
+                ..Default::default()
             },
             stop_reason: StopReason::ToolUse,
         }));

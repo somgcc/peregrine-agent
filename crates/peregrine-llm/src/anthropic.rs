@@ -10,6 +10,7 @@ use futures::Stream;
 use peregrine_core::{LlmClient, LlmEvent, LlmRequest, Message, StopReason, Usage};
 use reqwest::Client;
 
+use crate::retry::{self, Failure};
 use crate::sse::{SseEvent, SseParser};
 
 pub struct AnthropicClient {
@@ -25,7 +26,7 @@ impl AnthropicClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             model,
-            http: Client::new(),
+            http: retry::http_client(),
         }
     }
 }
@@ -118,6 +119,37 @@ pub fn to_anthropic_parts(messages: &[Message]) -> (String, Vec<serde_json::Valu
     (system_parts.join("\n\n"), out)
 }
 
+/// Mark the end of the last two user turns as prompt-cache points. The last
+/// one writes the prefix the next request will read; the one before it is
+/// what this request reads.
+fn mark_cache_points(messages: &mut [serde_json::Value]) {
+    for msg in messages
+        .iter_mut()
+        .rev()
+        .filter(|m| m["role"] == "user")
+        .take(2)
+    {
+        if let Some(block) = msg["content"].as_array_mut().and_then(|c| c.last_mut()) {
+            block["cache_control"] = serde_json::json!({"type": "ephemeral"});
+        }
+    }
+}
+
+/// Room for the reply. Too small a limit cuts a long `write` call in half,
+/// and a cut call is never executed; the API rejects a limit above the
+/// model's own.
+fn max_output_tokens(model: &str) -> u32 {
+    if model.contains("claude-3-7") {
+        32_000
+    } else if model.contains("claude-3-5") {
+        8_192
+    } else if model.contains("claude-3-") {
+        4_096
+    } else {
+        32_000
+    }
+}
+
 /// Stateful interpretation of one Anthropic SSE event. Pure apart from the
 /// index→tool-call-id map it maintains.
 #[derive(Debug, Default)]
@@ -144,14 +176,18 @@ impl AnthropicInterpreter {
         };
         match event.event.as_deref() {
             Some("message_start") => {
-                if let Some(input) = value
-                    .get("message")
-                    .and_then(|m| m.get("usage"))
-                    .and_then(|u| u.get("input_tokens"))
-                    .and_then(|v| v.as_u64())
-                {
-                    self.usage.input_tokens = input;
-                }
+                // The API reports cached input separately; `input_tokens`
+                // here means the whole prompt.
+                let count = |key: &str| {
+                    value
+                        .pointer(&format!("/message/usage/{key}"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                };
+                self.usage.cache_read_tokens = count("cache_read_input_tokens");
+                self.usage.input_tokens = count("input_tokens")
+                    + count("cache_creation_input_tokens")
+                    + self.usage.cache_read_tokens;
             }
             Some("content_block_start") => {
                 let index = value.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
@@ -270,11 +306,11 @@ impl LlmClient for AnthropicClient {
         };
         let http = self.http.clone();
         Box::pin(async_stream::stream! {
-            let (system, messages) = to_anthropic_parts(&req.messages);
-            let body = serde_json::json!({
+            let (system, mut messages) = to_anthropic_parts(&req.messages);
+            mark_cache_points(&mut messages);
+            let mut body = serde_json::json!({
                 "model": model,
-                "max_tokens": 4096,
-                "system": system,
+                "max_tokens": req.max_tokens.unwrap_or_else(|| max_output_tokens(&model)),
                 "messages": messages,
                 "tools": req.tools.iter().map(|t| serde_json::json!({
                     "name": t.name,
@@ -283,28 +319,39 @@ impl LlmClient for AnthropicClient {
                 })).collect::<Vec<_>>(),
                 "stream": true,
             });
-            let resp = match http
-                .post(format!("{base_url}/v1/messages"))
-                .header("x-api-key", &api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    yield LlmEvent::Error { message: format!("request failed: {e}") };
-                    return;
+            if !system.is_empty() {
+                // Tools come before the system prompt in the cached prefix,
+                // so this one point covers both.
+                body["system"] = serde_json::json!([{
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }]);
+            }
+            let mut attempt = 0;
+            let resp = loop {
+                let request = http
+                    .post(format!("{base_url}/v1/messages"))
+                    .header("x-api-key", &api_key)
+                    .header("anthropic-version", "2023-06-01")
+                    .json(&body);
+                match retry::send(request, attempt).await {
+                    Ok(resp) => break resp,
+                    Err(Failure::Retry { delay, reason }) => {
+                        attempt += 1;
+                        yield LlmEvent::Retry {
+                            attempt,
+                            delay_ms: delay.as_millis() as u64,
+                            reason,
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
+                    Err(Failure::Fatal(message)) => {
+                        yield LlmEvent::Error { message };
+                        return;
+                    }
                 }
             };
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                yield LlmEvent::Error {
-                    message: format!("provider returned {status}: {text}"),
-                };
-                return;
-            }
             let mut parser = SseParser::new();
             let mut interp = AnthropicInterpreter::new();
             let mut byte_stream = resp.bytes_stream();

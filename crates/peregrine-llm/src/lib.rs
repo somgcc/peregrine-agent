@@ -10,6 +10,7 @@ pub mod anthropic;
 pub mod auth;
 pub mod mock;
 pub mod openai;
+mod retry;
 pub mod sse;
 
 use std::sync::Arc;

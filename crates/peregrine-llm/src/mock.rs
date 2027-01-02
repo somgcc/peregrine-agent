@@ -50,7 +50,7 @@ impl MockClient {
                     MockPlan::ToolCall {
                         id: "mock-call-1".to_string(),
                         name: "bash".to_string(),
-                        args: serde_json::json!({"command": "ls -la"}),
+                        args: serde_json::json!({"command": LIST_COMMAND}),
                     }
                 } else if let Some(path) = read_path(&lower) {
                     MockPlan::ToolCall {
@@ -66,6 +66,9 @@ impl MockClient {
         }
     }
 }
+
+/// Lists the directory in the shell the `bash` tool uses on this system.
+const LIST_COMMAND: &str = if cfg!(windows) { "dir" } else { "ls -la" };
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MockPlan {
@@ -116,6 +119,7 @@ impl LlmClient for MockClient {
                     usage: Usage {
                         input_tokens,
                         output_tokens,
+                        ..Default::default()
                     },
                     stop_reason: StopReason::Stop,
                 });
@@ -139,6 +143,7 @@ impl LlmClient for MockClient {
                         usage: Usage {
                             input_tokens,
                             output_tokens: 8,
+                            ..Default::default()
                         },
                         stop_reason: StopReason::ToolUse,
                     },
@@ -195,7 +200,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(args.contains("ls -la"));
+        assert!(args.contains(LIST_COMMAND));
     }
 
     #[tokio::test]

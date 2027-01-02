@@ -166,6 +166,7 @@ fn tool_script() -> Vec<LlmEvent> {
             usage: Usage {
                 input_tokens: 7,
                 output_tokens: 3,
+                ..Default::default()
             },
             stop_reason: StopReason::ToolUse,
         },

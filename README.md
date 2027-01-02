@@ -28,6 +28,13 @@ page — download one file and run it (on Linux/macOS: `chmod +x` first). The
 sandbox backends are Linux-only; on macOS and Windows the agent runs with
 local tool execution (`--sandbox local`).
 
+To type `peregrine` in any folder, put the file on your `PATH`, or install
+from source, which does that for you:
+
+```sh
+cargo install --git https://github.com/somgcc/peregrine-agent peregrine
+```
+
 ## Quickstart
 
 ```sh
@@ -39,7 +46,7 @@ The mock provider needs no key and no network — it runs a full turn with a
 real tool call (`bash ls -la`) and answers from the result.
 
 ```sh
-# Interactive REPL (streaming, /exit to quit)
+# Terminal UI for the current folder (after installing: just `peregrine`)
 ./target/release/peregrine
 
 # NDJSON events on stdout (machine-readable, RPC-friendly)
@@ -63,7 +70,8 @@ ANTHROPIC_API_KEY=sk-ant-... \
 ## Architecture
 
 ```
-peregrine (CLI: interactive / --print / --json / web)
+peregrine (CLI: terminal UI / --repl / --print / --json / web)
+  └─ peregrine-tui    (terminal UI, optional: cargo feature `tui`)
   └─ peregrine-web    (local web console: token auth, SSE, approvals)
   └─ peregrine-tools  (built-in tools, definition-first, Ops trait)
   └─ peregrine-llm    (provider abstraction: OpenAI-compatible, Anthropic, mock)
@@ -110,13 +118,14 @@ Key properties, all tested:
   `allow < ask < deny`; budgets fail closed (`max_turns`, `max_tool_calls_per_session`
   default 100, turn timeout default 600 s, stream idle timeout default 120 s
   between provider events, loop detection: identical
-  tool+args ≥ 3 in a window of 10 → deny). `ask` in non-interactive mode is
+  tool+args ≥ 3 in a window of 10, with nothing new tried in between → deny). `ask` in non-interactive mode is
   a deny. The `before_tool_call` hook is the only permission gate, and it
   exists from day one — there is no "trust the terminal user" default for
   unattended use.
-- **Events over a bounded channel.** The loop never awaits the renderer;
-  backpressure is by coalescing (update events drop first; drops are counted
-  in the run outcome).
+- **Events over a bounded channel.** Streaming text is dropped (and
+  counted) when a reader lags, so rendering never slows the loop. Start and
+  end events are delivered: they have reserved room, and the loop waits up
+  to 5 s for a reader that is stuck.
 - **Sessions are an append-only JSONL event log** (one file per session,
   `<timestamp>_<session_id>.jsonl`, header line first). Resume is reload +
   replay; the system prompt and tool loadout live in the transcript as
@@ -127,7 +136,7 @@ Key properties, all tested:
 
 | Tool | Parameters | Notes |
 |---|---|---|
-| `read` | `{path, offset?, limit?}` | Line-based offset/limit, 1 MB cap |
+| `read` | `{path, offset?, limit?}` | Line-based offset/limit; 2000 lines by default, with a note where to continue; 1 MB cap |
 | `write` | `{path, content}` | Creates parent dirs, whole-file overwrite |
 | `edit` | `{path, edits: [{old_text, new_text}]}` | Non-empty `old_text` matched against the original file; must be unique and non-overlapping; shared logic across `LocalOps`/`SandboxOps`; returns a compact multi-hunk unified diff; 1 MB cap enforced on input and result |
 | `bash` | `{command, timeout?}` | stdout+stderr merged, streamed; timeout kills the process group; output over 100 KB spills to a temp file |
@@ -179,6 +188,32 @@ format), not code. Auth resolution: explicit override → stored credential
 `ANTHROPIC_API_KEY`, `OPENAI_BASE_URL`). Usage comes from the provider
 response; there are no char-count token estimates.
 
+Rate limits and other passing failures (429, 5xx, dropped connections) are
+retried up to five times with backoff, honoring `Retry-After`. Anthropic
+requests mark the system prompt, the tools and the latest messages as
+prompt-cache points; `usage.cache_read_tokens` says what that saved.
+
+### Terminal UI
+
+`peregrine` in a terminal opens it. The first time in a folder it asks
+whether you trust that folder; the agent does not start before you say yes.
+
+- **Panels:** the conversation, plus session limits, tool activity, changed
+  files and token usage. Windows under 92 columns show the conversation only.
+- **Approval:** without a sandbox, `bash`, `write` and `edit` show the exact
+  command or diff and wait for you: once, always for this tool, or refuse.
+  Under a sandbox they run without asking, as in the web console.
+- **Steering:** type while the agent works to redirect it; Esc stops it and
+  every process it started.
+- **Provider:** the first one with a key, Anthropic before OpenAI-compatible;
+  without a key it runs a canned demo. `PEREGRINE_PROVIDER` and
+  `PEREGRINE_MODEL` set your defaults.
+
+F1 lists the keys, `/` the commands, Ctrl+T switches between three color
+themes. The wheel scrolls; hold Shift (or press F2) to select text. Prefer
+plain lines? `peregrine --repl`. To build without the UI and its
+dependencies: `cargo build -p peregrine --no-default-features`.
+
 ### Web console
 
 `peregrine web` serves a local workbench (dsh-web-style, kept
@@ -220,8 +255,7 @@ CLI run.
   (as built)" for the full numbers and limits.
 - v0.2: sandbox (above) + web console (above; `ask` auto-resolves by
   sandbox presence, no human approval). Still open: compaction with a real local
-  tokenizer, `ratatui`/`crossterm` TUI (16 ms render coalescing),
-  MCP as an extension (not core).
+  tokenizer, MCP as an extension (not core).
 - Later: sub-agents, plan mode, multi-agent fleet (durable mail + worktrees,
   human-reviewed merge — no auto-merge).
 

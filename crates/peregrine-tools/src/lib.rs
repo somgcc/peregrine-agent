@@ -7,6 +7,8 @@
 pub mod edit;
 pub mod local_ops;
 pub mod tools;
+#[cfg(windows)]
+mod win;
 
 pub use edit::apply_edits;
 pub use local_ops::{LocalOps, MAX_FILE_BYTES};

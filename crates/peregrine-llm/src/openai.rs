@@ -11,6 +11,7 @@ use futures::Stream;
 use peregrine_core::{LlmClient, LlmEvent, LlmRequest, Message, StopReason, Usage};
 use reqwest::Client;
 
+use crate::retry::{self, Failure};
 use crate::sse::SseParser;
 
 pub struct OpenAiClient {
@@ -26,7 +27,7 @@ impl OpenAiClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             model,
-            http: Client::new(),
+            http: retry::http_client(),
         }
     }
 }
@@ -121,7 +122,7 @@ fn interpret_chunk(
     tool_ids: &mut HashMap<usize, String>,
 ) -> ChunkEvents {
     let mut out = ChunkEvents::default();
-    if let Some(usage) = value.get("usage") {
+    if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
         out.usage = Some(Usage {
             input_tokens: usage
                 .get("prompt_tokens")
@@ -129,6 +130,10 @@ fn interpret_chunk(
                 .unwrap_or(0),
             output_tokens: usage
                 .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            cache_read_tokens: usage
+                .pointer("/prompt_tokens_details/cached_tokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0),
         });
@@ -213,27 +218,29 @@ impl LlmClient for OpenAiClient {
                 "stream": true,
                 "stream_options": {"include_usage": true},
             });
-            let resp = match http
-                .post(format!("{base_url}/chat/completions"))
-                .bearer_auth(&api_key)
-                .json(&body)
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    yield LlmEvent::Error { message: format!("request failed: {e}") };
-                    return;
+            let mut attempt = 0;
+            let resp = loop {
+                let request = http
+                    .post(format!("{base_url}/chat/completions"))
+                    .bearer_auth(&api_key)
+                    .json(&body);
+                match retry::send(request, attempt).await {
+                    Ok(resp) => break resp,
+                    Err(Failure::Retry { delay, reason }) => {
+                        attempt += 1;
+                        yield LlmEvent::Retry {
+                            attempt,
+                            delay_ms: delay.as_millis() as u64,
+                            reason,
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
+                    Err(Failure::Fatal(message)) => {
+                        yield LlmEvent::Error { message };
+                        return;
+                    }
                 }
             };
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                yield LlmEvent::Error {
-                    message: format!("provider returned {status}: {text}"),
-                };
-                return;
-            }
             let mut parser = SseParser::new();
             let mut tool_ids: HashMap<usize, String> = HashMap::new();
             let mut usage = Usage::default();

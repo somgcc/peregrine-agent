@@ -86,7 +86,9 @@ pub struct Guardrails {
 }
 
 /// Loop detection (Orca `detect_loop`): an identical tool+args call
-/// repeating `threshold` times inside a window of `window` calls is a loop.
+/// repeating `threshold` times inside a window of `window` calls is a loop,
+/// unless something new was tried since its last run (edit, test, edit,
+/// test is work, not a loop).
 pub const LOOP_WINDOW: usize = 10;
 pub const LOOP_THRESHOLD: usize = 3;
 
@@ -166,19 +168,23 @@ impl Guardrails {
 /// True when executing this call would complete a loop: the identical
 /// (name, args) call already appears `LOOP_THRESHOLD - 1` times among the
 /// last `LOOP_WINDOW - 1` calls, so this one makes `LOOP_THRESHOLD`
-/// identical calls inside a window of `LOOP_WINDOW`.
+/// identical calls inside a window of `LOOP_WINDOW` — and no call seen for
+/// the first time in that window came after the last of them.
 pub fn detect_loop(
     recent: &VecDeque<(String, serde_json::Value)>,
     name: &str,
     args: &serde_json::Value,
 ) -> bool {
     let window_start = recent.len().saturating_sub(LOOP_WINDOW - 1);
-    let count = recent
-        .iter()
-        .skip(window_start)
-        .filter(|(n, a)| n == name && a == args)
-        .count();
-    count + 1 >= LOOP_THRESHOLD
+    let window: Vec<_> = recent.iter().skip(window_start).collect();
+    let same = |call: &&(String, serde_json::Value)| call.0 == name && call.1 == *args;
+    if window.iter().filter(|c| same(c)).count() + 1 < LOOP_THRESHOLD {
+        return false;
+    }
+    let last = window.iter().rposition(same).unwrap_or(0);
+    let tried_something_new =
+        (last + 1..window.len()).any(|i| !window[..i].contains(&window[i]));
+    !tried_something_new
 }
 
 #[cfg(test)]
@@ -244,6 +250,23 @@ mod tests {
             }),
             Verdict::Deny
         );
+    }
+
+    #[test]
+    fn edit_test_cycles_are_not_loops_but_ping_pong_is() {
+        let mut g = Guardrails::new(Budgets::default(), false);
+        let mut call = |name: &str, args: serde_json::Value| {
+            g.evaluate(GuardrailAction::ToolCall { name, args: &args })
+        };
+        for i in 0..6 {
+            assert_eq!(call("edit", json!({ "n": i })), Verdict::Allow);
+            assert_eq!(call("bash", json!({"command": "cargo test"})), Verdict::Allow);
+        }
+        for _ in 0..2 {
+            assert_eq!(call("read", json!({"path": "a"})), Verdict::Allow);
+            assert_eq!(call("read", json!({"path": "b"})), Verdict::Allow);
+        }
+        assert_eq!(call("read", json!({"path": "a"})), Verdict::Deny);
     }
 
     #[test]

@@ -1,7 +1,8 @@
-//! Peregrine CLI: interactive REPL, `--print`, `--json`.
+//! Peregrine CLI: terminal UI, line REPL, `--print`, `--json`.
 //!
 //! Modes (borrowed from Pi):
-//! * interactive REPL (default): streaming tokens, input preempts rendering
+//! * terminal UI (default in a terminal), see `peregrine-tui`.
+//! * `--repl`: line-based REPL: streaming tokens, input preempts rendering
 //!   (line-based in v0.1; ratatui/crossterm in v0.2).
 //! * `--print`: run once, print the final text, exit.
 //! * `--json`: NDJSON events on stdout (machine-readable, RPC-friendly).
@@ -17,7 +18,7 @@ use peregrine_core::{
     Guardrails, Hooks, Message, RunStatus, SessionLog, SystemSection, ToolCtx, ToolRegistry,
     EVENT_CHANNEL_CAPACITY,
 };
-use peregrine_llm::{create_client, ClientOptions, ProviderKind};
+use peregrine_llm::{create_client, ClientOptions, LlmError, ProviderKind};
 use peregrine_sandbox::{SandboxBackend, SandboxConfig, SandboxOps};
 use peregrine_tools::{register_builtin, LocalOps};
 use peregrine_web::{AgentFactory, WebConfig, WebServer};
@@ -29,13 +30,15 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "peregrine — a fast, efficient, responsive agent framework
 
 USAGE:
-    peregrine [OPTIONS] [PROMPT]
+    peregrine [OPTIONS]                terminal UI for the current folder
+    peregrine [OPTIONS] <PROMPT>       run one prompt, streaming the output
     peregrine --print [OPTIONS] <PROMPT>
     peregrine --json [OPTIONS] <PROMPT>
     peregrine web [OPTIONS]            local web console (127.0.0.1, token auth)
 
 OPTIONS:
-    --provider <name>   mock | openai-compatible | anthropic (default: mock)
+    --provider <name>   mock | openai-compatible | anthropic (default: mock;
+                        the terminal UI picks the one it finds a key for)
     --model <model>     model id (default: provider default)
     --session <id|path> resume a session (default: start a new one)
     --cwd <dir>         working directory (default: current directory)
@@ -44,14 +47,15 @@ OPTIONS:
                         kiri-style confines bash to the working directory)
     --task-workspace    copy the project to a fresh writable workspace and
                         report its path (requires a sandbox; one-shot or web)
+    --repl              plain line-based prompt instead of the terminal UI
     --print             run once, print the final text, exit
     --json              stream NDJSON events on stdout
     --port <n>          web console port (default: ephemeral, printed in URL)
     --no-open           web: do not open the browser automatically
-    --ask-tools <list>  web: tools gated by guardrail ask, comma-separated
+    --ask-tools <list>  web/tui: tools gated by guardrail ask, comma-separated
                         (default: bash,write,edit; empty = none). Ask is
-                        auto-resolved, never human-approved: allowed
-                        under a real sandbox, denied without one.
+                        allowed under a real sandbox. Without one, web
+                        denies it and tui asks you.
                         Web mode defaults --sandbox to kiri-style.
     --help              print this help
     --version           print the version
@@ -59,13 +63,18 @@ OPTIONS:
 EXAMPLES:
     peregrine --print --provider mock \"list the files\"
     peregrine --provider openai-compatible --print \"fix the failing test\"
-    peregrine                       # interactive REPL
+    peregrine                       # terminal UI
+    peregrine --session <id>        # continue a session
     peregrine web --provider mock   # web console demo, no API key needed
+
+ENVIRONMENT:
+    ANTHROPIC_API_KEY, OPENAI_API_KEY, OPENAI_BASE_URL
+    PEREGRINE_PROVIDER, PEREGRINE_MODEL   defaults for --provider and --model
 ";
 
 #[derive(Debug, Default)]
 struct Args {
-    provider: String,
+    provider: Option<String>,
     model: Option<String>,
     session: Option<String>,
     cwd: Option<PathBuf>,
@@ -74,21 +83,31 @@ struct Args {
     print: bool,
     json: bool,
     web: bool,
+    tui: bool,
+    repl: bool,
     port: u16,
     no_open: bool,
     ask_tools: Option<String>,
     prompt: Option<String>,
 }
 
+fn env_setting(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
-        provider: "mock".to_string(),
+        provider: env_setting("PEREGRINE_PROVIDER"),
+        model: env_setting("PEREGRINE_MODEL"),
         ..Default::default()
     };
     let mut positional: Vec<String> = Vec::new();
     let mut raw: Vec<String> = std::env::args().skip(1).collect();
     if raw.first().map(String::as_str) == Some("web") {
         args.web = true;
+        raw.remove(0);
+    } else if raw.first().map(String::as_str) == Some("tui") {
+        args.tui = true;
         raw.remove(0);
     }
     let mut it = raw.into_iter().peekable();
@@ -102,6 +121,7 @@ fn parse_args() -> Result<Args, String> {
                 println!("peregrine {VERSION}");
                 std::process::exit(0);
             }
+            "--repl" => args.repl = true,
             "--print" => args.print = true,
             "--json" => args.json = true,
             "--task-workspace" => args.task_workspace = true,
@@ -120,9 +140,10 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--provider" => {
-                args.provider = it
-                    .next()
-                    .ok_or_else(|| "--provider needs a value".to_string())?;
+                args.provider = Some(
+                    it.next()
+                        .ok_or_else(|| "--provider needs a value".to_string())?,
+                );
             }
             "--model" => {
                 args.model = Some(
@@ -148,7 +169,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             _ if arg.starts_with("--provider=") => {
-                args.provider = arg.trim_start_matches("--provider=").to_string();
+                args.provider = Some(arg.trim_start_matches("--provider=").to_string());
             }
             _ if arg.starts_with("--model=") => {
                 args.model = Some(arg.trim_start_matches("--model=").to_string());
@@ -180,7 +201,33 @@ fn parse_args() -> Result<Args, String> {
     if !positional.is_empty() {
         args.prompt = Some(positional.join(" "));
     }
+    // In a terminal with nothing else asked for, open the UI.
+    #[cfg(feature = "tui")]
+    if !(args.web || args.repl || args.print || args.json || args.prompt.is_some()) {
+        args.tui |= peregrine_tui::is_interactive();
+    }
     Ok(args)
+}
+
+/// The provider to use, and what to tell the user if it is only the demo.
+fn choose_provider(args: &Args) -> Result<(ProviderKind, Option<String>), LlmError> {
+    if let Some(name) = &args.provider {
+        return Ok((ProviderKind::parse(name)?, None));
+    }
+    if !args.tui {
+        return Ok((ProviderKind::Mock, None));
+    }
+    let with_key = [ProviderKind::Anthropic, ProviderKind::OpenAiCompatible]
+        .into_iter()
+        .find(|kind| peregrine_llm::auth::resolve_api_key(*kind, None).is_some());
+    Ok(match with_key {
+        Some(kind) => (kind, None),
+        None => {
+            let notice = "Demo mode: no API key found, so answers are canned.\n\
+                          Set ANTHROPIC_API_KEY or OPENAI_API_KEY and start again.";
+            (ProviderKind::Mock, Some(notice.to_string()))
+        }
+    })
 }
 
 fn default_sections() -> Vec<SystemSection> {
@@ -216,6 +263,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         Some(dir) => dir.canonicalize()?,
         None => std::env::current_dir()?,
     };
+    // Before anything touches the folder.
+    #[cfg(feature = "tui")]
+    if args.tui && !peregrine_tui::confirm_trust(&cwd)? {
+        return Ok(());
+    }
     // Web mode defaults to the kiri-style sandbox: the sandbox IS the
     // authorization boundary, so the console runs confined unless Leo
     // explicitly picks local/off (then ask-gated tools auto-deny).
@@ -281,7 +333,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut registry = ToolRegistry::new();
     register_builtin(&mut registry);
 
-    let kind = ProviderKind::parse(&args.provider)?;
+    let (kind, notice) = choose_provider(&args)?;
     let model = args
         .model
         .clone()
@@ -298,6 +350,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if args.web {
         return run_web(
             &args,
+            kind,
             &effective_sandbox,
             effective_cwd,
             ctx,
@@ -306,6 +359,23 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             model,
         )
         .await;
+    }
+
+    if args.tui {
+        #[cfg(feature = "tui")]
+        return run_tui(
+            &args,
+            (kind, notice),
+            &effective_sandbox,
+            effective_cwd,
+            ctx,
+            registry,
+            client,
+            model,
+        )
+        .await;
+        #[cfg(not(feature = "tui"))]
+        return Err("this build has no TUI (cargo feature `tui` is off)".into());
     }
 
     let interactive = args.prompt.is_none() && !args.print && !args.json;
@@ -435,8 +505,10 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
 /// ask auto-resolves by sandbox presence (no human approval: the
 /// sandbox IS the authorization boundary); ask_tools defaults to
 /// the mutating tools.
+#[allow(clippy::too_many_arguments)]
 async fn run_web(
     args: &Args,
+    kind: ProviderKind,
     effective_sandbox: &Option<String>,
     cwd: PathBuf,
     ctx: ToolCtx,
@@ -446,14 +518,7 @@ async fn run_web(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let session_dir = default_session_dir()
         .ok_or("no session directory (HOME unset); cannot start web console")?;
-    let ask_tools: Vec<String> = match &args.ask_tools {
-        None => vec!["bash".into(), "write".into(), "edit".into()],
-        Some(list) => list
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    };
+    let ask_tools = ask_tools(args);
     let model_label = model.clone();
     let registry = Arc::new(registry);
     let factory_ask_tools = ask_tools.clone();
@@ -475,7 +540,7 @@ async fn run_web(
         WebConfig {
             port: args.port,
             session_dir,
-            provider: args.provider.clone(),
+            provider: provider_name(kind).to_string(),
             model: model_label,
             sandbox: effective_sandbox
                 .clone()
@@ -499,6 +564,91 @@ async fn run_web(
         open_browser(&url);
     }
     server.serve().await?;
+    Ok(())
+}
+
+fn provider_name(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Mock => "mock",
+        ProviderKind::OpenAiCompatible => "openai-compatible",
+        ProviderKind::Anthropic => "anthropic",
+    }
+}
+
+/// Tools gated by guardrail ask in web and TUI mode.
+fn ask_tools(args: &Args) -> Vec<String> {
+    match &args.ask_tools {
+        None => vec!["bash".into(), "write".into(), "edit".into()],
+        Some(list) => list
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    }
+}
+
+/// Terminal UI mode: configured exactly like a CLI run. Asks are allowed
+/// under a real sandbox (it is the authorization boundary) and put to the
+/// user without one.
+#[cfg(feature = "tui")]
+#[allow(clippy::too_many_arguments)]
+async fn run_tui(
+    args: &Args,
+    (kind, notice): (ProviderKind, Option<String>),
+    effective_sandbox: &Option<String>,
+    cwd: PathBuf,
+    ctx: ToolCtx,
+    registry: ToolRegistry,
+    client: Arc<dyn peregrine_core::LlmClient>,
+    model: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let session_dir = default_session_dir();
+    let (log, resumed) = match (&args.session, &session_dir) {
+        (Some(spec), _) => {
+            let path = resolve_session_path(spec, session_dir.as_deref())?;
+            let messages = peregrine_core::replay(&path)?.messages;
+            (Some(Arc::new(SessionLog::open(&path)?)), messages)
+        }
+        (None, Some(dir)) => (Some(Arc::new(SessionLog::create(dir, &cwd)?.0)), Vec::new()),
+        (None, None) => (None, Vec::new()),
+    };
+    let budgets = Budgets {
+        // Somebody is watching, and a session lasts as long as they like.
+        max_tool_calls_per_session: 1000,
+        ..Budgets::default()
+    };
+    let config = peregrine_tui::TuiConfig {
+        provider: provider_name(kind).to_string(),
+        notice,
+        max_turns: budgets.max_turns,
+        max_tool_calls: budgets.max_tool_calls_per_session,
+        model: model.clone(),
+        sandbox: effective_sandbox
+            .clone()
+            .unwrap_or_else(|| "local".to_string()),
+        cwd,
+        auto_allow: matches!(
+            effective_sandbox.as_deref(),
+            Some("kiri-style" | "bwrap" | "docker")
+        ),
+        log,
+        resumed,
+    };
+    let mut guardrails = Guardrails::new(budgets, true);
+    guardrails.ask_tools = ask_tools(args);
+    peregrine_tui::run(config, move |tx, hooks| {
+        Agent::new(
+            client,
+            Arc::new(registry),
+            ctx,
+            model,
+            default_sections(),
+            guardrails,
+            hooks,
+            Some(tx),
+        )
+    })
+    .await?;
     Ok(())
 }
 

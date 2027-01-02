@@ -5,9 +5,11 @@
 //! and one cancellation flag per run. `prompt()` errors if a run is active;
 //! use `steer()` / `follow_up()` instead.
 //!
-//! Events go over a bounded `tokio::mpsc` channel. The loop never awaits
-//! the renderer; backpressure is by coalescing (update events are dropped
-//! first, structural events are counted as dropped if the channel is full).
+//! Events go over a bounded `tokio::mpsc` channel. Streaming deltas are
+//! dropped (and counted) when the reader falls behind, so a slow renderer
+//! never slows the loop. Structural events (start/end of runs, turns,
+//! messages, tools) are delivered: an eighth of the channel is reserved for
+//! them, and the loop waits briefly for a reader that still lags.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -78,6 +80,16 @@ pub enum AgentEvent {
     },
     TurnEnd {
         turn: usize,
+        /// What this turn's request cost.
+        #[serde(default)]
+        usage: Usage,
+    },
+    /// The provider refused or dropped the request; it is sent again after
+    /// `delay_ms`.
+    ProviderRetry {
+        attempt: u32,
+        delay_ms: u64,
+        reason: String,
     },
     MessageStart,
     MessageUpdate {
@@ -88,6 +100,7 @@ pub enum AgentEvent {
         text: String,
     },
     ToolExecutionStart {
+        /// The model's call id, as in the transcript.
         id: String,
         name: String,
         /// The call arguments, so a UI can render the card without
@@ -178,6 +191,10 @@ pub struct Hooks {
 /// Capacity of the bounded event channel.
 pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 
+/// How long the loop waits for a full channel to take a structural event.
+/// After one timeout it stops waiting until the reader recovers.
+const EVENT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Shared control handle for a run: the steer queue and the cancel flag.
 ///
 /// The loop owns the `Agent` exclusively while a run is in flight, so the
@@ -188,16 +205,16 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 /// the queue at every turn boundary.
 pub struct AgentControl {
     steer_queue: std::sync::Mutex<VecDeque<Message>>,
-    cancelled: AtomicBool,
-    cancelled_notify: tokio::sync::Notify,
+    /// A watch, not a `Notify`: every tool of a parallel batch waits on it,
+    /// and an abort must reach all of them.
+    cancelled: tokio::sync::watch::Sender<bool>,
 }
 
 impl AgentControl {
     fn new() -> Self {
         Self {
             steer_queue: std::sync::Mutex::new(VecDeque::new()),
-            cancelled: AtomicBool::new(false),
-            cancelled_notify: tokio::sync::Notify::new(),
+            cancelled: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -212,13 +229,12 @@ impl AgentControl {
     /// Abort the current run. The loop observes the flag between turns
     /// and at stream poll time.
     pub fn abort(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.cancelled_notify.notify_one();
+        self.cancelled.send_replace(true);
     }
 
     /// True when an abort was requested.
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        *self.cancelled.borrow()
     }
 
     fn drain_steer(&self) -> Vec<Message> {
@@ -230,7 +246,13 @@ impl AgentControl {
     }
 
     fn reset_cancelled(&self) {
-        self.cancelled.store(false, Ordering::SeqCst);
+        self.cancelled.send_replace(false);
+    }
+
+    /// Wait until an abort is requested.
+    async fn cancelled(&self) {
+        // Cannot fail: `self` holds the sender.
+        let _ = self.cancelled.subscribe().wait_for(|c| *c).await;
     }
 }
 
@@ -250,6 +272,8 @@ pub struct Agent {
     turns: usize,
     tool_calls_made: AtomicUsize,
     dropped_events: Arc<AtomicUsize>,
+    /// The event reader timed out once; do not wait for it again.
+    reader_stalled: AtomicBool,
     last_tool_defs: Vec<ToolDef>,
 }
 
@@ -287,6 +311,7 @@ impl Agent {
             turns: 0,
             tool_calls_made: AtomicUsize::new(0),
             dropped_events: Arc::new(AtomicUsize::new(0)),
+            reader_stalled: AtomicBool::new(false),
             last_tool_defs: defs,
         }
     }
@@ -376,18 +401,32 @@ impl Agent {
         Ok(outcome)
     }
 
-    fn emit(&self, event: AgentEvent) {
-        if let Some(tx) = &self.event_tx {
-            match tx.try_send(event) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Backpressure by coalescing: the event is dropped; the
-                    // loop never awaits the renderer. Count it so the
-                    // outcome reports the loss honestly.
-                    self.dropped_events.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
+    /// Deliver a structural event. Never blocks for long: see [`EVENT_PATIENCE`].
+    async fn emit(&self, event: AgentEvent) {
+        let Some(tx) = &self.event_tx else { return };
+        let event = match tx.try_send(event) {
+            Ok(()) => {
+                self.reader_stalled.store(false, Ordering::Relaxed);
+                return;
             }
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+            Err(mpsc::error::TrySendError::Full(event)) => event,
+        };
+        if self.reader_stalled.load(Ordering::Relaxed)
+            || matches!(
+                tx.send_timeout(event, EVENT_PATIENCE).await,
+                Err(mpsc::error::SendTimeoutError::Timeout(_))
+            )
+        {
+            self.reader_stalled.store(true, Ordering::Relaxed);
+            self.dropped_events.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Send a streaming delta, or drop and count it when the reader lags.
+    fn emit_delta(&self, event: AgentEvent) {
+        if let Some(tx) = &self.event_tx {
+            send_delta(tx, event, &self.dropped_events);
         }
     }
 
@@ -428,10 +467,12 @@ impl Agent {
     async fn run_loop(&mut self) -> AgentOutcome {
         self.emit(AgentEvent::AgentStart {
             model: self.model.clone(),
-        });
+        })
+.await;
         let mut status = RunStatus::Completed;
         let mut pending: Vec<Message> = self.drain_steer();
         let mut need_turn = true;
+        let turns_before = self.turns;
 
         'outer: loop {
             while need_turn {
@@ -455,13 +496,17 @@ impl Agent {
                 let turn = self.turns;
                 if self
                     .guardrails
-                    .evaluate(GuardrailAction::TurnStart { turn })
+                    .evaluate(GuardrailAction::TurnStart {
+                        // The budget is per run, not per session.
+                        turn: turn - turns_before,
+                    })
                     == Verdict::Deny
                 {
                     status = RunStatus::MaxTurnsExceeded;
                     break 'outer;
                 }
-                self.emit(AgentEvent::TurnStart { turn });
+                self.emit(AgentEvent::TurnStart { turn })
+.await;
 
                 if let Some(hook) = &self.hooks.prepare_request {
                     hook(&mut self.messages);
@@ -478,12 +523,13 @@ impl Agent {
                 let turn_timeout = self.guardrails.budgets.turn_timeout;
                 let turn_deadline = tokio::time::Instant::now() + turn_timeout;
 
-                self.emit(AgentEvent::MessageStart);
+                self.emit(AgentEvent::MessageStart).await;
                 let acc =
                     match tokio::time::timeout_at(turn_deadline, self.collect_stream(&req)).await {
                         Ok(acc) => acc,
                         Err(_) => {
-                            self.emit(AgentEvent::TurnEnd { turn });
+                            self.emit(AgentEvent::TurnEnd { turn, usage: Usage::default() })
+.await;
                             status = RunStatus::Error(format!(
                                 "turn {turn} timed out after {}s",
                                 turn_timeout.as_secs()
@@ -491,23 +537,28 @@ impl Agent {
                             break 'outer;
                         }
                     };
-                self.usage.add(acc.usage);
+                let usage = acc.usage;
+                self.usage.add(usage);
 
                 match acc.stop_reason {
                     Some(StopReason::Error) => {
                         let msg = acc.error.unwrap_or_else(|| "provider error".to_string());
                         self.emit(AgentEvent::MessageEnd {
                             text: String::new(),
-                        });
-                        self.emit(AgentEvent::TurnEnd { turn });
+                        })
+.await;
+                        self.emit(AgentEvent::TurnEnd { turn, usage })
+.await;
                         status = RunStatus::Error(msg);
                         break 'outer;
                     }
                     Some(StopReason::Aborted) => {
                         self.emit(AgentEvent::MessageEnd {
                             text: String::new(),
-                        });
-                        self.emit(AgentEvent::TurnEnd { turn });
+                        })
+.await;
+                        self.emit(AgentEvent::TurnEnd { turn, usage })
+.await;
                         status = RunStatus::Aborted;
                         break 'outer;
                     }
@@ -517,7 +568,8 @@ impl Agent {
                 let stop_reason = acc.stop_reason;
                 let assistant_msg = acc.into_message();
                 let text = assistant_msg.text().unwrap_or_default();
-                self.emit(AgentEvent::MessageEnd { text });
+                self.emit(AgentEvent::MessageEnd { text })
+.await;
                 // Own the call data before moving the message into the
                 // transcript: results must be appended in source order.
                 let owned_calls: Vec<(String, String, serde_json::Value)> = assistant_msg
@@ -554,7 +606,8 @@ impl Agent {
                     }
                 }
 
-                self.emit(AgentEvent::TurnEnd { turn });
+                self.emit(AgentEvent::TurnEnd { turn, usage })
+.await;
 
                 if let Some(hook) = &self.hooks.finish_turn {
                     if hook() == TurnDecision::End {
@@ -580,7 +633,8 @@ impl Agent {
         self.emit(AgentEvent::AgentEnd {
             status: status.clone(),
             usage: self.usage,
-        });
+        })
+.await;
         AgentOutcome {
             status,
             usage: self.usage,
@@ -633,11 +687,23 @@ impl Agent {
                     .reset(tokio::time::Instant::now() + idle_timeout);
             }
             match &event {
-                LlmEvent::TextDelta { text } => self.emit(AgentEvent::MessageUpdate {
+                LlmEvent::TextDelta { text } => self.emit_delta(AgentEvent::MessageUpdate {
                     text_delta: text.clone(),
                     thinking: false,
                 }),
-                LlmEvent::ThinkingDelta { text } => self.emit(AgentEvent::MessageUpdate {
+                LlmEvent::Retry {
+                    attempt,
+                    delay_ms,
+                    reason,
+                } => {
+                    self.emit(AgentEvent::ProviderRetry {
+                        attempt: *attempt,
+                        delay_ms: *delay_ms,
+                        reason: reason.clone(),
+                    })
+                    .await
+                }
+                LlmEvent::ThinkingDelta { text } => self.emit_delta(AgentEvent::MessageUpdate {
                     text_delta: text.clone(),
                     thinking: true,
                 }),
@@ -697,7 +763,17 @@ impl Agent {
                         }
                         Verdict::Ask => {
                             let approved = match &self.hooks.approval {
-                                Some(hook) => hook(name.to_string(), (*args).clone()).await,
+                                // An abort must not wait for the answer.
+                                Some(hook) => tokio::select! {
+                                    biased;
+                                    () = self.control.cancelled() => {
+                                        prepared.push(Prepared::Failed(ToolResult::error(
+                                            format!("tool {name} aborted"),
+                                        )));
+                                        continue;
+                                    }
+                                    ok = hook(name.to_string(), (*args).clone()) => ok,
+                                },
                                 None => false,
                             };
                             if !approved {
@@ -746,11 +822,18 @@ impl Agent {
         let this: &Agent = self;
         let futures: Vec<_> = prepared
             .iter()
-            .map(|p| async move {
+            .zip(calls)
+            .map(|(p, (id, name, args))| async move {
                 match p {
-                    Prepared::Failed(result) => result.clone(),
+                    // Refused calls are shown too: a UI that hides them
+                    // leaves the user guessing why the model changed course.
+                    Prepared::Failed(result) => {
+                        this.emit_tool_start(id, name, args).await;
+                        this.emit_tool_end(id, name, result, 0).await;
+                        result.clone()
+                    }
                     Prepared::Ready { tool, name, args } => {
-                        this.execute_one(tool, name, args, call_timeout).await
+                        this.execute_one(tool, id, name, args, call_timeout).await
                     }
                 }
             })
@@ -762,12 +845,27 @@ impl Agent {
     /// long tool call ends promptly on Ctrl-C instead of running to its
     /// timeout.
     async fn cancelled_wait(&self) {
-        loop {
-            if self.control.is_cancelled() {
-                return;
-            }
-            self.control.cancelled_notify.notified().await;
-        }
+        self.control.cancelled().await
+    }
+
+    async fn emit_tool_start(&self, id: &str, name: &str, args: &serde_json::Value) {
+        self.emit(AgentEvent::ToolExecutionStart {
+            id: id.to_string(),
+            name: name.to_string(),
+            args: args.clone(),
+        })
+        .await
+    }
+
+    async fn emit_tool_end(&self, id: &str, name: &str, result: &ToolResult, duration_ms: u64) {
+        self.emit(AgentEvent::ToolExecutionEnd {
+            id: id.to_string(),
+            name: name.to_string(),
+            is_error: result.is_error,
+            duration_ms,
+            result_preview: result.content.chars().take(RESULT_PREVIEW_CHARS).collect(),
+        })
+        .await
     }
 
     /// One prepared tool call: execute (concurrent with its batch), then the
@@ -777,29 +875,27 @@ impl Agent {
     async fn execute_one(
         &self,
         tool: &Arc<dyn crate::tool::Tool>,
+        id: &str,
         name: &str,
         args: &serde_json::Value,
         timeout: std::time::Duration,
     ) -> ToolResult {
-        let seq = self.tool_calls_made.fetch_add(1, Ordering::SeqCst);
-        let event_id = format!("{name}:{seq}");
+        self.tool_calls_made.fetch_add(1, Ordering::SeqCst);
         let started = std::time::Instant::now();
-        self.emit(AgentEvent::ToolExecutionStart {
-            id: event_id.clone(),
-            name: name.to_string(),
-            args: args.clone(),
-        });
+        self.emit_tool_start(id, name, args).await;
         // Live output: this call's chunks go to the event channel as
         // ToolExecutionUpdate, so the UI prints them as they arrive. The
         // sink only try-sends — the loop never awaits the renderer.
         let mut ctx = self.ctx.clone();
         if let Some(tx) = self.event_tx.clone() {
-            let id = event_id.clone();
+            let id = id.to_string();
+            let dropped = self.dropped_events.clone();
             ctx.output_sink = Some(Arc::new(move |text: &str| {
-                let _ = tx.try_send(AgentEvent::ToolExecutionUpdate {
+                let update = AgentEvent::ToolExecutionUpdate {
                     id: id.clone(),
                     text: text.to_string(),
-                });
+                };
+                send_delta(&tx, update, &dropped);
             }));
         }
         // The call is bounded by `timeout`, and by an abort: whichever
@@ -823,14 +919,19 @@ impl Agent {
                 result = overridden;
             }
         }
-        self.emit(AgentEvent::ToolExecutionEnd {
-            id: event_id,
-            name: name.to_string(),
-            is_error: result.is_error,
-            duration_ms: started.elapsed().as_millis() as u64,
-            result_preview: result.content.chars().take(RESULT_PREVIEW_CHARS).collect(),
-        });
+        self.emit_tool_end(id, name, &result, started.elapsed().as_millis() as u64)
+            .await;
         result
+    }
+}
+
+/// Send a delta unless the channel is down to its structural reserve.
+fn send_delta(tx: &mpsc::Sender<AgentEvent>, event: AgentEvent, dropped: &AtomicUsize) {
+    let reserve = tx.max_capacity() / 8;
+    if tx.capacity() <= reserve
+        || matches!(tx.try_send(event), Err(mpsc::error::TrySendError::Full(_)))
+    {
+        dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1109,6 +1210,7 @@ mod tests {
                 usage: Usage {
                     input_tokens: 5,
                     output_tokens: 5,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
             },

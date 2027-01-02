@@ -22,6 +22,12 @@ pub const BASH_OUTPUT_CAP: usize = 100_000;
 /// Default timeout for `bash` when the caller gives none (2 minutes).
 pub const BASH_DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Lines `read` returns when the caller gives no limit.
+pub const READ_DEFAULT_LINES: usize = 2000;
+
+/// Most characters one `read` returns, whatever the limit.
+pub const READ_OUTPUT_CAP: usize = 100_000;
+
 /// Register all four built-in tools into a registry.
 pub fn register_builtin(registry: &mut ToolRegistry) {
     registry.register(Arc::new(ReadTool));
@@ -59,7 +65,7 @@ pub struct ReadArgs {
     /// First line to return (0-based). Defaults to 0.
     #[serde(default)]
     pub offset: Option<usize>,
-    /// Maximum lines to return. Defaults to the whole file.
+    /// Maximum lines to return. Defaults to 2000.
     #[serde(default)]
     pub limit: Option<usize>,
 }
@@ -70,7 +76,7 @@ impl Tool for ReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a file as text, optionally starting at a line offset and limited to a number of lines. Paths resolve under the working directory."
+        "Read a file as text, optionally starting at a line offset and limited to a number of lines (default 2000). A note at the end says where to continue if there is more. Paths resolve under the working directory."
     }
 
     fn parameters(&self) -> Schema {
@@ -88,12 +94,47 @@ impl Tool for ReadTool {
         };
         Box::pin(async move {
             let path = std::path::Path::new(&args.path);
-            match ctx.ops.read_file(path, args.offset, args.limit).await {
-                Ok(text) => ToolResult::ok(text),
+            let limit = args.limit.unwrap_or(READ_DEFAULT_LINES);
+            // One line more than asked for tells whether the file goes on.
+            let probe = limit.saturating_add(1);
+            match ctx.ops.read_file(path, args.offset, Some(probe)).await {
+                Ok(text) => ToolResult::ok(page(text, args.offset.unwrap_or(0), limit)),
                 Err(e) => ToolResult::error(format!("read failed: {e}")),
             }
         })
     }
+}
+
+/// Cut a read to `limit` lines and `READ_OUTPUT_CAP` characters, and say
+/// where the rest starts.
+fn page(mut text: String, offset: usize, limit: usize) -> String {
+    let mut lines = 0;
+    let mut chars = 0;
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        let len = line.chars().count();
+        if lines == limit || (lines > 0 && chars + len > READ_OUTPUT_CAP) {
+            break;
+        }
+        lines += 1;
+        chars += len;
+        end += line.len();
+    }
+    let more = end < text.len();
+    text.truncate(end);
+    // A single line longer than the cap (minified code, data) is cut inside.
+    let cut = text.char_indices().nth(READ_OUTPUT_CAP).map(|(i, _)| i);
+    if let Some(cut) = cut {
+        text.truncate(cut);
+        text.push_str("\n[line cut: it is longer than one read returns]");
+    }
+    if more {
+        text.push_str(&format!(
+            "\n[more lines follow; continue with offset {}]",
+            offset + lines
+        ));
+    }
+    text
 }
 
 // ---------------------------------------------------------------- write
@@ -205,7 +246,7 @@ pub struct BashTool;
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub struct BashArgs {
-    /// Shell command to run (via `sh -c`).
+    /// Shell command to run.
     pub command: String,
     /// Timeout in seconds. Defaults to 120. On timeout the process group
     /// is killed.
@@ -219,7 +260,11 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run a shell command. stdout and stderr are merged. Output over 100KB is truncated, with the full output spilled to a temp file."
+        if cfg!(windows) {
+            "Run a command with Windows cmd.exe (use dir, type and findstr, not ls, cat and grep). stdout and stderr are merged. Output over 100KB is truncated, with the full output spilled to a temp file."
+        } else {
+            "Run a shell command. stdout and stderr are merged. Output over 100KB is truncated, with the full output spilled to a temp file."
+        }
     }
 
     fn parameters(&self) -> Schema {
@@ -306,6 +351,68 @@ mod tests {
             dir.to_path_buf(),
             Arc::new(LocalOps::new(dir.to_path_buf()).unwrap()),
         )
+    }
+
+    const SLEEP_30: &str = if cfg!(windows) {
+        "ping -n 30 127.0.0.1 >nul"
+    } else {
+        "sleep 30"
+    };
+
+    #[tokio::test]
+    async fn read_stops_at_the_default_and_says_where_to_go_on() {
+        let dir = tempdir();
+        std::fs::write(dir.path().join("big.txt"), "line\n".repeat(5000)).unwrap();
+        let ctx = ctx_in(dir.path());
+        let r = ReadTool
+            .execute(&ctx, serde_json::json!({"path": "big.txt"}))
+            .await;
+        assert_eq!(r.content.lines().filter(|l| *l == "line").count(), 2000);
+        assert!(r.content.ends_with("continue with offset 2000]"));
+        let r = ReadTool
+            .execute(&ctx, serde_json::json!({"path": "big.txt", "offset": 4000}))
+            .await;
+        assert_eq!(r.content.lines().count(), 1000);
+        std::fs::write(dir.path().join("wide.txt"), "字".repeat(200_000)).unwrap();
+        let r = ReadTool
+            .execute(&ctx, serde_json::json!({"path": "wide.txt"}))
+            .await;
+        assert!(r.content.chars().count() < READ_OUTPUT_CAP + 100);
+    }
+
+    /// Quotes survive, and output is UTF-8 whatever the system code page is.
+    #[tokio::test]
+    async fn bash_keeps_quotes_and_unicode() {
+        let dir = tempdir();
+        let ctx = ctx_in(dir.path());
+        let r = BashTool
+            .execute(&ctx, serde_json::json!({"command": "echo \"a b\" 你好"}))
+            .await;
+        let expected = if cfg!(windows) { "\"a b\" 你好" } else { "a b 你好" };
+        assert_eq!(r.content.trim(), expected);
+    }
+
+    /// Ending a command ends what it started, on every system.
+    #[tokio::test]
+    async fn bash_timeout_kills_grandchildren() {
+        let dir = tempdir();
+        let ctx = ctx_in(dir.path());
+        let command = if cfg!(windows) {
+            std::fs::write(
+                dir.path().join("slow.cmd"),
+                "@ping -n 4 127.0.0.1 >nul\r\n@echo alive> marker.txt\r\n",
+            )
+            .unwrap();
+            "cmd /C slow.cmd"
+        } else {
+            "sh -c 'sleep 3; echo alive > marker.txt' & wait"
+        };
+        let r = BashTool
+            .execute(&ctx, serde_json::json!({"command": command, "timeout": 1}))
+            .await;
+        assert!(r.is_error);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!dir.path().join("marker.txt").exists());
     }
 
     fn tempdir() -> tempfile::TempDir {
@@ -429,7 +536,7 @@ mod tests {
         let r = BashTool
             .execute(
                 &ctx,
-                serde_json::json!({"command": "sleep 30", "timeout": 1}),
+                serde_json::json!({"command": SLEEP_30, "timeout": 1}),
             )
             .await;
         assert!(start.elapsed() < Duration::from_secs(10));
@@ -550,7 +657,7 @@ mod tests {
         let r = BashTool
             .execute(
                 &ctx,
-                serde_json::json!({"command": "sleep 10", "timeout": 1}),
+                serde_json::json!({"command": SLEEP_30, "timeout": 1}),
             )
             .await;
         assert!(r.is_error);

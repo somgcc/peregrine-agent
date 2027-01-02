@@ -118,7 +118,9 @@ emit agent_end
   to the same file while different files mutate in parallel.
 - Events (`agent_start/end`, `turn_start/end`, `message_start/update/end`,
   `tool_execution_start/update/end`) are sent over a bounded `tokio::mpsc`
-  channel. The loop never awaits the renderer; backpressure by coalescing.
+  channel. Streaming deltas are dropped when the reader lags; structural
+  events are delivered (an eighth of the channel is reserved for them, and
+  the loop waits at most 5 s for a stuck reader).
 
 ## Providers (borrowed from Pi, without the sprawl)
 
@@ -160,7 +162,8 @@ tighten, never loosen. Every phase must have a concrete enforcement hook.
 Budgets (fail closed): `max_turns`, `max_tool_calls_per_session`
 (default 100), turn timeout (default 600 s), stream idle timeout between
 provider events (default 120 s; `0` disables), loop detection (identical
-tool+args cycle ≥ 3 in a window of 10 → deny), cost/token budget hooks
+tool+args ≥ 3 in a window of 10 with nothing new tried in between → deny),
+cost/token budget hooks
 (unpriced model is never priced at $0 — unknown cost asks, never passes).
 `ask` in non-interactive mode is a deny. Permission policy hook
 (`before_tool_call` → allow/deny/ask) exists from day one — no
@@ -177,9 +180,7 @@ the future server mode.
 
 ## CLI modes (borrowed from Pi)
 
-- Interactive: REPL with streaming tokens, 16 ms render coalescing, input
-  preempts rendering, line-diff output (ratatui/crossterm in v0.2; simple
-  line-based REPL in v0.1).
+- Interactive: the terminal UI (see below); `--repl` for plain lines.
 - `--print`: run once, print final text, exit.
 - `--json`: NDJSON events on stdout (machine-readable, RPC-friendly).
 - `--provider`, `--model`, `--session` (resume), `--cwd`.
@@ -338,6 +339,30 @@ project's: fast, simple, extreme-minimal.
   never a panic. The token is never written to session logs.
 - Mock provider drives the whole UI with no network/key:
   `peregrine web --provider mock`.
+
+## Terminal UI (as built)
+
+`crates/peregrine-tui`, behind the default cargo feature `tui`.
+
+- **Three independent parts.** The agent task only try-sends its output; an
+  event task folds events into `App` at full speed; the draw loop paints the
+  latest state at most every 16 ms, and sleeps when nothing changes (0 CPU
+  when idle). A terminal that needs 50 ms per write does not slow the agent.
+- **Own renderer, Ratatui's idea.** Each frame is painted into a grid of
+  cells (`canvas`), and only cells that differ from the last frame are sent
+  (`term`), inside a synchronized update. This costs 11 crates (crossterm,
+  unicode-width) where Ratatui would add 46.
+- **Untrusted text.** Model and tool output passes `text::sanitize` when a
+  `Line` is made, so it cannot carry escape sequences.
+- **Layout is incremental.** Each conversation block caches its wrapped rows;
+  a streaming message wraps only its new lines.
+- **Approvals cannot be answered by accident.** A prompt takes keys only
+  after 800 ms without typing, shows the whole call (scrolling if needed,
+  and saying how much is out of view), and an abort refuses it.
+- **Folder trust** and the theme live in `~/.config/peregrine/tui.json`.
+  Trust covers subfolders. `--print`, `--json`, `--repl` and `web` do not ask.
+- Measure the overhead with
+  `cargo run -p peregrine-tui --example overhead --release`.
 
 ## Perf targets (gated, not hoped for)
 

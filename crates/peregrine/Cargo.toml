@@ -14,12 +14,18 @@ path = "src/main.rs"
 name = "custom_tool"
 path = "../../examples/custom_tool.rs"
 
+[features]
+default = ["tui"]
+# Terminal UI (`peregrine tui`). Off: no extra dependency, no extra code.
+tui = ["dep:peregrine-tui"]
+
 [dependencies]
 peregrine-core.workspace = true
 peregrine-llm.workspace = true
 peregrine-sandbox.workspace = true
 peregrine-tools.workspace = true
 peregrine-web.workspace = true
+peregrine-tui = { workspace = true, optional = true }
 tokio.workspace = true
 futures.workspace = true
 serde.workspace = true

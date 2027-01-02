@@ -201,8 +201,7 @@ impl Ops for LocalOps {
                     return;
                 }
             };
-            let pid = child.id();
-            let mut group_guard = ProcessGroupGuard { pid };
+            let mut tree = ProcessTree::of(&child);
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<CmdChunk>(64);
@@ -221,9 +220,8 @@ impl Ops for LocalOps {
                     Some(d) => match tokio::time::timeout_at(d, rx.recv()).await {
                         Ok(c) => c,
                         Err(_) => {
-                            // Timeout: kill the whole process group.
-                            kill_process_group(pid);
-                            group_guard.pid = None;
+                            // Timeout: kill everything the command started.
+                            drop(tree);
                             let _ = child.kill().await;
                             yield CmdChunk::Exit(None);
                             return;
@@ -237,7 +235,7 @@ impl Ops for LocalOps {
                 }
             }
             let status = child.wait().await;
-            group_guard.pid = None;
+            tree.release();
             match status {
                 Ok(status) => yield CmdChunk::Exit(status.code()),
                 Err(_) => yield CmdChunk::Exit(None),
@@ -246,17 +244,63 @@ impl Ops for LocalOps {
     }
 }
 
-/// Kills the child's whole process group if the stream is dropped before
-/// completion (e.g. user Ctrl-C or the agent's outer tool timeout drops the
-/// stream). Disarmed on timeout or after the child is reaped so a reused
-/// process group id is never signalled later.
-struct ProcessGroupGuard {
-    pid: Option<u32>,
+/// Everything a command started. Dropped before the command is done (user
+/// abort, tool timeout), it kills the whole tree, not just the shell.
+#[cfg(unix)]
+struct ProcessTree(Option<u32>);
+
+#[cfg(unix)]
+impl ProcessTree {
+    fn of(child: &tokio::process::Child) -> Self {
+        Self(child.id())
+    }
+
+    /// The command ended by itself. The group id may be reused from now on,
+    /// so it must not be signalled later.
+    fn release(&mut self) {
+        self.0 = None;
+    }
 }
 
-impl Drop for ProcessGroupGuard {
+#[cfg(unix)]
+impl Drop for ProcessTree {
     fn drop(&mut self) {
-        kill_process_group(self.pid);
+        if let Some(pid) = self.0 {
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct ProcessTree {
+    /// Closing the job kills what is left in it.
+    _job: Option<crate::win::Job>,
+}
+
+#[cfg(windows)]
+impl ProcessTree {
+    fn of(child: &tokio::process::Child) -> Self {
+        Self {
+            _job: child
+                .raw_handle()
+                .and_then(|h| crate::win::Job::around(h).ok()),
+        }
+    }
+
+    fn release(&mut self) {}
+}
+
+/// One line of command output as text: UTF-8, else the legacy encoding.
+fn decode(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        #[cfg(windows)]
+        Err(_) => crate::win::decode_oem(bytes)
+            .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
+        #[cfg(not(windows))]
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -281,7 +325,7 @@ pub async fn pump_stream<R>(
                     if end > start && pending[end - 1] == b'\r' {
                         end -= 1;
                     }
-                    let mut text = String::from_utf8_lossy(&pending[start..end]).into_owned();
+                    let mut text = decode(&pending[start..end]);
                     text.push('\n');
                     let chunk = if is_stderr {
                         CmdChunk::Stderr(text)
@@ -301,7 +345,7 @@ pub async fn pump_stream<R>(
         }
     }
     if !pending.is_empty() {
-        let mut text = String::from_utf8_lossy(&pending).into_owned();
+        let mut text = decode(&pending);
         text.push('\n');
         let chunk = if is_stderr {
             CmdChunk::Stderr(text)
@@ -312,14 +356,14 @@ pub async fn pump_stream<R>(
     }
 }
 
+/// Start the command with no input: it must not take keys meant for the UI.
 #[cfg(unix)]
 fn spawn_shell(cmd: &str, cwd: &Path) -> io::Result<tokio::process::Child> {
-    // kill_on_drop kills the direct shell child; ProcessGroupGuard above
-    // kills the whole process group on stream drop.
     tokio::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
         .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .process_group(0)
@@ -327,31 +371,26 @@ fn spawn_shell(cmd: &str, cwd: &Path) -> io::Result<tokio::process::Child> {
         .spawn()
 }
 
-#[cfg(not(unix))]
+/// Stock Windows has no `sh`; cmd.exe is the shell that exists.
+///
+/// The command gets a hidden console of its own, so it cannot draw over the
+/// UI. The line is passed raw, because cmd does not understand the `\"`
+/// escapes Rust adds to ordinary arguments.
+#[cfg(windows)]
 fn spawn_shell(cmd: &str, cwd: &Path) -> io::Result<tokio::process::Child> {
-    // Stock Windows has no `sh`; cmd.exe is the shell that exists.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    // cmd.exe cannot start in a `\\?\` path, which canonicalize returns.
+    let cwd = cwd.to_string_lossy();
     tokio::process::Command::new("cmd")
-        .arg("/C")
-        .arg(cmd)
-        .current_dir(cwd)
+        .raw_arg(format!("/D /S /C \"{cmd}\""))
+        .current_dir(cwd.strip_prefix(r"\\?\").unwrap_or(&cwd))
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
         .kill_on_drop(true)
         .spawn()
 }
-
-/// Kill a process group (Unix) so a timed-out command's children die too.
-#[cfg(unix)]
-fn kill_process_group(pid: Option<u32>) {
-    if let Some(pid) = pid {
-        unsafe {
-            libc::killpg(pid as i32, libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: Option<u32>) {}
 
 /// Resolve `.` and `..` lexically (no filesystem access). The result is
 /// absolute when the input is absolute.
@@ -471,7 +510,14 @@ mod tests {
         use futures::StreamExt;
         let dir = tempfile::tempdir().unwrap();
         let ops = LocalOps::new(dir.path().to_path_buf()).unwrap();
-        let mut stream = ops.run_command("printf '\\377\\n'; echo AFTER_MARKER", None);
+        // A lone 0xff byte, then an ordinary line.
+        std::fs::write(dir.path().join("raw.txt"), b"\xff\n").unwrap();
+        let cmd = if cfg!(windows) {
+            "type raw.txt & echo AFTER_MARKER"
+        } else {
+            "cat raw.txt; echo AFTER_MARKER"
+        };
+        let mut stream = ops.run_command(cmd, None);
         let mut all = String::new();
         while let Some(chunk) = stream.next().await {
             match chunk {
@@ -479,7 +525,9 @@ mod tests {
                 CmdChunk::Exit(code) => assert_eq!(code, Some(0)),
             }
         }
-        assert!(all.contains('\u{fffd}'), "{all:?}");
+        if !cfg!(windows) {
+            assert!(all.contains('\u{fffd}'), "{all:?}");
+        }
         assert!(all.contains("AFTER_MARKER"), "{all:?}");
     }
 

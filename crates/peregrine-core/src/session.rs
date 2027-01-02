@@ -9,6 +9,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -79,7 +80,10 @@ impl SessionLog {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let id = format!("{millis:x}-{}", std::process::id());
+        // The counter keeps sessions created in the same millisecond apart.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{millis:x}-{}-{n}", std::process::id());
         let filename = format!("{}_{id}.jsonl", unix_secs());
         let path = dir.join(filename);
         let header = SessionHeader::new(id, cwd);
@@ -99,8 +103,14 @@ impl SessionLog {
         ))
     }
 
-    /// Open an existing session file for appending (resume).
+    /// Open an existing session file for appending (resume). A line cut
+    /// short by a crash is removed, so new entries start on a fresh line.
     pub fn open(path: &Path) -> io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        if whole < bytes.len() {
+            OpenOptions::new().write(true).open(path)?.set_len(whole as u64)?;
+        }
         let replayed = replay(path)?;
         let header = replayed.header.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "session file has no header")
@@ -141,20 +151,24 @@ impl SessionLog {
     }
 }
 
-/// Replay a session file: header, messages and events in order.
+/// Replay a session file: header, messages and events in order. An
+/// unfinished last line (the process died while writing it) is ignored.
 pub fn replay(path: &Path) -> io::Result<ReplayedSession> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(File::open(path)?);
     let mut out = ReplayedSession::default();
-    for (n, line) in reader.lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
+    let mut line = Vec::new();
+    for n in 1.. {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let entry: SessionEntry = serde_json::from_str(&line).map_err(|e| {
+        let entry: SessionEntry = serde_json::from_slice(&line).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("session line {}: {e}", n + 1),
+                format!("session line {n}: {e}"),
             )
         })?;
         match entry {
@@ -166,14 +180,19 @@ pub fn replay(path: &Path) -> io::Result<ReplayedSession> {
     Ok(out)
 }
 
+/// Peregrine's per-user directory: `~/.config/peregrine`. The home directory
+/// is `HOME`, or `USERPROFILE` where that is unset (stock Windows).
+pub fn config_dir() -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".config").join("peregrine"))
+}
+
 /// Default session directory: `~/.config/peregrine/sessions`.
 pub fn default_session_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".config")
-            .join("peregrine")
-            .join("sessions")
-    })
+    config_dir().map(|dir| dir.join("sessions"))
 }
 
 #[cfg(test)]
@@ -208,6 +227,34 @@ mod tests {
             replayed.events[0],
             AgentEvent::AgentStart { .. }
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sessions_created_together_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!("peregrine-session-test3-{}", std::process::id()));
+        for _ in 0..50 {
+            SessionLog::create(&dir, Path::new("/tmp")).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 50);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_line_cut_short_by_a_crash_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("peregrine-session-test4-{}", std::process::id()));
+        let (log, _) = SessionLog::create(&dir, Path::new("/tmp")).unwrap();
+        log.append_message(&Message::user_text("你好")).unwrap();
+        let path = log.path().to_path_buf();
+        drop(log);
+        // Cut inside a multi-byte character.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"type\":\"message\",\"da\xe4\xbd").unwrap();
+        drop(file);
+        assert_eq!(replay(&path).unwrap().messages.len(), 1);
+        let log = SessionLog::open(&path).unwrap();
+        log.append_message(&Message::user_text("next")).unwrap();
+        assert_eq!(replay(&path).unwrap().messages.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

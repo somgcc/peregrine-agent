@@ -17,6 +17,6 @@ pub use agent::{Agent, AgentControl, AgentError, AgentEvent, AgentOutcome, Appro
 pub use guardrails::{Budgets, GuardrailAction, Guardrails, Verdict};
 pub use llm::{LlmClient, LlmEvent, LlmRequest, StopReason, Usage};
 pub use ops::{CmdChunk, Ops};
-pub use session::{SessionLog, default_session_dir, replay};
+pub use session::{SessionLog, config_dir, default_session_dir, replay};
 pub use tool::{Tool, ToolCtx, ToolOutputSink, ToolRegistry, ToolResult};
 pub use transcript::{AssistantContent, Message, SystemSection, ToolDef, ToolLoadout, UserContent};

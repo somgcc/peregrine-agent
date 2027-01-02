@@ -38,12 +38,7 @@ pub fn read_stored_key(provider: &str) -> Option<String> {
 }
 
 fn auth_file_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".config")
-            .join("peregrine")
-            .join("auth.json")
-    })
+    peregrine_core::config_dir().map(|dir| dir.join("auth.json"))
 }
 
 #[cfg(test)]

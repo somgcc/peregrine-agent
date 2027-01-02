@@ -29,8 +29,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::Mutex;
 
 use crate::child::{
-    self, ChildSpec, CHILD_CONTROL_FD, CHILD_STATUS_FD, CHILD_STDERR_FD, CHILD_STDIN_FD,
-    CHILD_STDOUT_FD,
+    self, ChildSpec,
 };
 use crate::config::{SandboxBackend, SandboxConfig, SandboxInfo};
 use crate::linux::{self, CloneArgs};
@@ -86,15 +85,6 @@ struct Inner {
 /// (and parallel agents) share one supervisor process, and two instances
 /// starting their counters at 0 would collide on the same run dir.
 static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(0);
-
-/// Serializes the `dup3`-to-100-104 + `clone3` sequence. The child ends
-/// are positioned at FIXED descriptor numbers (100-104) so the child
-/// can find them without a data channel; two threads doing that at once
-/// would steal each other's descriptors. The lock is held only across
-/// the synchronous fork (a few syscalls, no await inside), never across
-/// the status read. The child inherits a copy of the locked mutex and
-/// never touches it (it execs or exits), so there is no deadlock.
-static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub struct SandboxOps {
     inner: Arc<Inner>,
@@ -589,7 +579,7 @@ impl Inner {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 
-    /// Create the pipes, position their ends at fds 100-104, and `clone3`.
+    /// Create the pipes and `clone3`.
     /// In the child this never returns (`child_main` execs or exits).
     /// In the parent it returns the child's pid and the supervisor's ends.
     fn clone3_fork(
@@ -598,8 +588,6 @@ impl Inner {
         has_stdin: bool,
         parked: bool,
     ) -> io::Result<Clone3Fork> {
-        // Serialize the fixed-fd positioning + clone3 (see SPAWN_LOCK).
-        let _spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut owned: Vec<RawFd> = Vec::new();
         let pipe = |owned: &mut Vec<RawFd>| -> io::Result<(RawFd, RawFd)> {
             let mut fds = [0; 2];
@@ -639,36 +627,11 @@ impl Inner {
         } else {
             None
         };
-        // Position the child ends at 100-104, then drop the originals.
-        let place = |src: RawFd, target: RawFd, owned: &mut Vec<RawFd>| -> io::Result<()> {
-            let r = unsafe { libc::dup3(src, target, libc::O_CLOEXEC) };
-            if r < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            owned.retain(|&f| f != src);
-            unsafe { libc::close(src) };
-            Ok(())
-        };
-        let stdin_src = if has_stdin {
-            r_in.unwrap()
-        } else {
-            null_fd.unwrap()
-        };
-        if let Err(e) = (|| -> io::Result<()> {
-            place(stdin_src, CHILD_STDIN_FD, &mut owned)?;
-            place(w_out, CHILD_STDOUT_FD, &mut owned)?;
-            place(w_err, CHILD_STDERR_FD, &mut owned)?;
-            place(w_stat, CHILD_STATUS_FD, &mut owned)?;
-            if let Some(r) = r_ctl {
-                place(r, CHILD_CONTROL_FD, &mut owned)?;
-            }
-            Ok(())
-        })() {
-            for fd in owned {
-                unsafe { libc::close(fd) };
-            }
-            return Err(e);
-        }
+        // The child is a copy-on-write fork: it sees the same descriptor
+        // numbers, so it can be told the real ones. (Moving them to fixed
+        // numbers would close whatever the process already had there.)
+        let stdin_src = r_in.or(null_fd).expect("a pipe or /dev/null was opened");
+        let child_fds = [stdin_src, w_out, w_err, w_stat, r_ctl.unwrap_or(-1)];
         let mut flags: u64 = (libc::CLONE_NEWNS
             | libc::CLONE_NEWPID
             | libc::CLONE_NEWNET
@@ -684,20 +647,17 @@ impl Inner {
         };
         let ret = unsafe { linux::clone3(&args) };
         let pid = match ret {
-            Ok(0) => unsafe { child::child_main(spec) },
+            Ok(0) => unsafe { child::child_main(spec, child_fds) },
             Ok(pid) => pid,
             Err(e) => {
-                for fd in [100, 101, 102, 103, 104] {
-                    unsafe { libc::close(fd) };
-                }
                 for fd in owned {
                     unsafe { libc::close(fd) };
                 }
                 return Err(e);
             }
         };
-        // Parent: drop the 100-104 dups; keep the supervisor's ends.
-        for fd in [100, 101, 102, 103, 104] {
+        // Parent: drop the child's ends; keep the supervisor's.
+        for fd in child_fds.into_iter().filter(|fd| *fd >= 0) {
             unsafe { libc::close(fd) };
         }
         Ok(Clone3Fork {

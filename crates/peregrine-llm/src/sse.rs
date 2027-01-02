@@ -14,7 +14,9 @@ pub struct SseEvent {
 /// Incremental SSE parser: feed raw bytes, get complete events.
 #[derive(Debug, Default)]
 pub struct SseParser {
-    buf: String,
+    /// Raw bytes: a chunk may end in the middle of a character, so only
+    /// whole lines are decoded.
+    buf: Vec<u8>,
     current_data: Vec<String>,
     current_event: Option<String>,
 }
@@ -26,11 +28,17 @@ impl SseParser {
 
     /// Feed bytes; returns all events completed by this chunk.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        self.buf.push_str(&String::from_utf8_lossy(bytes));
+        let mut from = self.buf.len();
+        self.buf.extend_from_slice(bytes);
         let mut events = Vec::new();
-        while let Some(pos) = self.buf.find('\n') {
-            let line = self.buf[..pos].trim_end_matches('\r').to_string();
-            self.buf.drain(..=pos);
+        let mut start = 0;
+        while let Some(len) = self.buf[from..].iter().position(|b| *b == b'\n') {
+            let end = from + len;
+            let line = String::from_utf8_lossy(&self.buf[start..end])
+                .trim_end_matches('\r')
+                .to_string();
+            start = end + 1;
+            from = start;
             if line.is_empty() {
                 if !self.current_data.is_empty() {
                     events.push(SseEvent {
@@ -49,6 +57,7 @@ impl SseParser {
             }
             // Other fields (`id:`, `retry:`) are ignored.
         }
+        self.buf.drain(..start);
         events
     }
 
@@ -79,6 +88,18 @@ mod tests {
         let out = p.feed(b"2}\n\n");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].data, "{\"b\": 2}");
+    }
+
+    #[test]
+    fn a_character_split_between_chunks_survives() {
+        let raw = "data: 你好世界\r\n\r\n".as_bytes();
+        for cut in 1..raw.len() {
+            let mut p = SseParser::new();
+            let mut out = p.feed(&raw[..cut]);
+            out.extend(p.feed(&raw[cut..]));
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].data, "你好世界");
+        }
     }
 
     #[test]
