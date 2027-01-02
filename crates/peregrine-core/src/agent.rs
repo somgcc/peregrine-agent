@@ -569,7 +569,7 @@ impl Agent {
                 }
 
                 let stop_reason = acc.stop_reason;
-                let assistant_msg = acc.into_message();
+                let (assistant_msg, arg_errors) = acc.into_message_with_arg_errors();
                 let text = assistant_msg.text().unwrap_or_default();
                 self.emit(AgentEvent::MessageEnd { text })
 .await;
@@ -599,7 +599,9 @@ impl Agent {
                             .iter()
                             .map(|(id, name, args)| (id.as_str(), name.as_str(), args))
                             .collect();
-                        let results = self.execute_tool_calls(&call_refs, turn_deadline).await;
+                        let results = self
+                            .execute_tool_calls(&call_refs, &arg_errors, turn_deadline)
+                            .await;
                         for ((id, _, _), result) in owned_calls.iter().zip(results) {
                             self.messages.push(Message::ToolResult {
                                 call_id: id.clone(),
@@ -727,6 +729,7 @@ impl Agent {
     async fn execute_tool_calls(
         &mut self,
         calls: &[(&str, &str, &serde_json::Value)],
+        arg_errors: &[Option<String>],
         turn_deadline: tokio::time::Instant,
     ) -> Vec<ToolResult> {
         enum Prepared<'a> {
@@ -738,7 +741,11 @@ impl Agent {
             Failed(ToolResult),
         }
         let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(calls.len());
-        for (_id, name, args) in calls {
+        for (index, (_id, name, args)) in calls.iter().enumerate() {
+            if let Some(Some(err)) = arg_errors.get(index) {
+                prepared.push(Prepared::Failed(ToolResult::error(err.clone())));
+                continue;
+            }
             let Some(tool) = self.tools.get(name) else {
                 prepared.push(Prepared::Failed(ToolResult::error(format!(
                     "unknown tool: {name}"
@@ -1776,5 +1783,135 @@ mod tests {
                 .count();
             assert_eq!(errors, 0, "tool calls must not be denied or loop-blocked");
         }
+    }
+
+    struct OptionalTool {
+        executions: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct OptionalToolArgs {
+        #[allow(dead_code)]
+        opt: Option<String>,
+    }
+
+    impl Tool for OptionalTool {
+        fn name(&self) -> &str {
+            "opt_tool"
+        }
+
+        fn description(&self) -> &str {
+            "Tool with only optional arguments."
+        }
+
+        fn parameters(&self) -> schemars::Schema {
+            schemars::schema_for!(OptionalToolArgs)
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _ctx: &'a ToolCtx,
+            _args: serde_json::Value,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send + 'a>> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { ToolResult::ok("executed with defaults") })
+        }
+    }
+
+    fn broken_tool_call_script(id: &str, name: &str, args: &str) -> Vec<LlmEvent> {
+        vec![
+            LlmEvent::ToolCallDelta {
+                id: id.into(),
+                name: Some(name.into()),
+                args_delta: args.into(),
+            },
+            LlmEvent::Done {
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn malformed_tool_json_never_executes_even_all_optional_tool() {
+        let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(OptionalTool {
+            executions: executions.clone(),
+        }));
+        let ctx = ToolCtx::new("/tmp".into(), Arc::new(FakeOps));
+        let client = Arc::new(ScriptedClient::new(vec![
+            broken_tool_call_script("c1", "opt_tool", "{\"opt\":\"unterminated"),
+            text_script("retrying with valid JSON"),
+        ]));
+        let mut agent = Agent::new(
+            client,
+            Arc::new(tools),
+            ctx,
+            "mock-1".to_string(),
+            vec![],
+            Guardrails::new(crate::guardrails::Budgets::default(), false),
+            Hooks::default(),
+            None,
+        );
+
+        let outcome = agent.prompt("go".to_string()).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(outcome.tool_calls, 0);
+        assert_eq!(executions.load(Ordering::SeqCst), 0);
+        let result = agent
+            .messages()
+            .iter()
+            .find_map(|m| match m {
+                Message::ToolResult { result, .. } => Some(result.clone()),
+                _ => None,
+            })
+            .expect("tool result message appended");
+        assert!(result.is_error);
+        assert!(result.content.contains("not valid JSON"), "{}", result.content);
+        assert!(!result.content.contains("missing required argument"));
+    }
+
+    #[tokio::test]
+    async fn mixed_valid_and_malformed_calls_run_only_valid_in_source_order() {
+        let first_turn = vec![
+            LlmEvent::ToolCallDelta {
+                id: "c1".into(),
+                name: Some("bash".into()),
+                args_delta: "{\"command\":\"ls\"}".into(),
+            },
+            LlmEvent::ToolCallDelta {
+                id: "c2".into(),
+                name: Some("bash".into()),
+                args_delta: "{\"command\":\"echo 中文".into(),
+            },
+            LlmEvent::Done {
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+            },
+        ];
+        let mut agent = test_agent(vec![first_turn, text_script("done")]);
+        let outcome = agent.prompt("go".to_string()).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Completed);
+        assert_eq!(outcome.tool_calls, 1);
+
+        let msgs = agent.messages();
+        let results: Vec<_> = msgs
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult {
+                    call_id,
+                    result,
+                } => Some((call_id.as_str(), result)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, "c1");
+        assert!(!results[0].1.is_error);
+        assert_eq!(results[0].1.content, "a.txt\nb.txt");
+        assert_eq!(results[1].0, "c2");
+        assert!(results[1].1.is_error);
+        assert!(results[1].1.content.contains("not valid JSON"));
     }
 }

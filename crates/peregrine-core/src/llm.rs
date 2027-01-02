@@ -172,7 +172,23 @@ impl StreamAccumulator {
     }
 
     /// Build the assistant message from what was accumulated.
-    pub fn into_message(mut self) -> crate::transcript::Message {
+    ///
+    /// Unparseable non-empty tool arguments are represented as `{}` in the
+    /// transcript (so the provider transcript stays well-formed); use
+    /// `into_message_with_arg_errors` in the loop so those calls are never
+    /// executed with substituted arguments.
+    pub fn into_message(self) -> crate::transcript::Message {
+        self.into_message_with_arg_errors().0
+    }
+
+    /// Build the assistant message and per-tool-call argument parse errors,
+    /// in the same order as `message.tool_calls()`. Blank arguments (some
+    /// providers omit `{}` for zero-argument tools) parse as `{}` without
+    /// error; non-blank invalid JSON yields `Some(error_message)` and must
+    /// be reported as an `is_error` result without executing the tool.
+    pub fn into_message_with_arg_errors(
+        mut self,
+    ) -> (crate::transcript::Message, Vec<Option<String>>) {
         use crate::transcript::AssistantContent;
         let mut content = Vec::new();
         if !self.thinking.is_empty() {
@@ -185,18 +201,33 @@ impl StreamAccumulator {
                 text: std::mem::take(&mut self.text),
             });
         }
+        let mut arg_errors = Vec::with_capacity(self.tool_calls.len());
         for call in &self.tool_calls {
-            // Salvage: unparseable args become an empty object; the loop
-            // reports the parse failure as an is_error result, never a crash.
-            let args = serde_json::from_str(&call.args_json)
-                .unwrap_or(serde_json::Value::Object(Default::default()));
+            let (args, err) = if call.args_json.trim().is_empty() {
+                (serde_json::Value::Object(Default::default()), None)
+            } else {
+                match serde_json::from_str(&call.args_json) {
+                    Ok(value) => (value, None),
+                    Err(e) => {
+                        let preview: String = call.args_json.chars().take(200).collect();
+                        let message = format!(
+                            "refused to execute tool `{}`: arguments are not valid JSON ({e}); \
+                             nothing was executed. Re-issue the tool call with valid JSON \
+                             arguments (raw preview: {preview:?})",
+                            call.name
+                        );
+                        (serde_json::Value::Object(Default::default()), Some(message))
+                    }
+                }
+            };
+            arg_errors.push(err);
             content.push(AssistantContent::ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 args,
             });
         }
-        crate::transcript::Message::Assistant { content }
+        (crate::transcript::Message::Assistant { content }, arg_errors)
     }
 }
 
@@ -247,5 +278,35 @@ mod tests {
         }));
         assert_eq!(acc.stop_reason, Some(StopReason::Error));
         assert_eq!(acc.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn unparseable_tool_args_are_flagged_and_blank_args_default_to_empty_object() {
+        let mut acc = StreamAccumulator::new();
+        acc.feed(LlmEvent::ToolCallDelta {
+            id: "c1".into(),
+            name: Some("bash".into()),
+            args_delta: "{\"command\":".into(),
+        });
+        acc.feed(LlmEvent::ToolCallDelta {
+            id: "c2".into(),
+            name: Some("no_args".into()),
+            args_delta: "".into(),
+        });
+        acc.feed(LlmEvent::ToolCallDelta {
+            id: "c3".into(),
+            name: Some("bash".into()),
+            args_delta: "{\"command\":\"ls\"}".into(),
+        });
+        let (msg, errors) = acc.into_message_with_arg_errors();
+        let calls = msg.tool_calls();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(errors.len(), 3);
+        assert!(errors[0].as_deref().is_some_and(|e| e.contains("not valid JSON")));
+        assert_eq!(errors[1], None);
+        assert_eq!(errors[2], None);
+        assert!(calls[0].2.is_object() && calls[0].2.as_object().unwrap().is_empty());
+        assert!(calls[1].2.is_object() && calls[1].2.as_object().unwrap().is_empty());
+        assert_eq!(calls[2].2["command"], "ls");
     }
 }
